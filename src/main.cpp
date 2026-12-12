@@ -209,10 +209,54 @@ static String effectiveMediaUrl() {
 }
 
 // ---------------------------------------------------------------- clock
-// Taiwan time (UTC+8, no DST). NTP syncs on WiFi connect; the WebUI
-// can set the clock manually for offline/AP use. Nothing is
-// persisted: power loss resets the RTC and NTP refills it online.
+// Taiwan time (UTC+8, no DST). The Plus2's BM8563 hardware RTC
+// (AXP192 LDO1 rail) keeps time while the battery has charge, even
+// powered off: boot loads system time from it, NTP sync and manual
+// WebUI set write back to it. Stored as local Taiwan time.
 static bool ntpSyncPending = false;
+
+// Write current system time to the BM8563. Called only on sync
+// events (NTP completion, manual set), never periodically.
+static void writeRtc() {
+  if (!M5.Rtc.isEnabled()) return;
+  time_t now = time(nullptr);
+  struct tm tmv;
+  localtime_r(&now, &tmv);
+  M5.Rtc.setDateTime(&tmv);
+  Serial.printf("rtc: written %04d-%02d-%02d %02d:%02d:%02d\n",
+                tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
+
+// Boot: seed system time from the BM8563 so the clock works
+// immediately, offline included. VL flag = RTC lost power at some
+// point (battery fully drained), contents untrustworthy.
+static void loadRtc() {
+  m5::rtc_datetime_t dt;
+  bool ok = M5.Rtc.isEnabled() && M5.Rtc.getDateTime(&dt) &&
+            !M5.Rtc.getVoltLow() && dt.date.year >= 2024 &&
+            dt.date.year <= 2099 && dt.date.month >= 1 &&
+            dt.date.month <= 12 && dt.date.date >= 1 &&
+            dt.date.date <= 31 && dt.time.hours <= 23 &&
+            dt.time.minutes <= 59 && dt.time.seconds <= 59;
+  if (!ok) {
+    Serial.println("rtc: invalid/empty");
+    return;
+  }
+  struct tm tmv = {};
+  tmv.tm_year = dt.date.year - 1900;
+  tmv.tm_mon = dt.date.month - 1;
+  tmv.tm_mday = dt.date.date;
+  tmv.tm_hour = dt.time.hours;
+  tmv.tm_min = dt.time.minutes;
+  tmv.tm_sec = dt.time.seconds;
+  tmv.tm_isdst = -1;
+  struct timeval tv = {mktime(&tmv), 0};
+  settimeofday(&tv, nullptr);
+  Serial.printf("rtc: loaded %04d-%02d-%02d %02d:%02d:%02d\n",
+                dt.date.year, dt.date.month, dt.date.date,
+                dt.time.hours, dt.time.minutes, dt.time.seconds);
+}
 
 static void startNtp() {
   configTzTime("CST-8", "pool.ntp.org", "time.google.com");
@@ -234,6 +278,7 @@ static void clockService() {
     Serial.printf("ntp: synced %04d-%02d-%02d %02d:%02d:%02d\n",
                   tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                   tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    writeRtc();
   }
 }
 
@@ -3439,7 +3484,8 @@ static void handleRoot() {
           (clockValid() ? clockLabel() + "（台灣時間）"
                         : String("尚未同步")) +
           "。連上 WiFi 後會以 NTP 自動同步；離線或設定熱點時可手動設定，"
-          "之後連上網路 NTP 會覆寫。時間不儲存，斷電重開需重新同步。</p>"
+          "之後連上網路 NTP 會覆寫。時間會寫入硬體 RTC（BM8563），"
+          "電池有電時關機也保留，開機立即有時間。</p>"
           "<form method=\"POST\" action=\"/time\">"
           "<label>手動設定時間</label>"
           "<input name=\"datetime\" type=\"datetime-local\" step=\"1\">"
@@ -3620,6 +3666,7 @@ static void handleSetTime() {
       settimeofday(&tv, nullptr);
       Serial.printf("clock: manually set %04d-%02d-%02d %02d:%02d:%02d\n",
                     year, mon, day, hour, min, sec);
+      writeRtc();
     }
   }
   if (!ok) {
@@ -3885,6 +3932,7 @@ void setup() {
 
   setenv("TZ", "CST-8", 1);  // Taiwan time, also for manual clock set
   tzset();
+  loadRtc();  // BM8563: clock works offline from boot
   loadConfig();
   M5.Display.setRotation(cfg.rotation);  // landscape 240x135, maybe flipped
   M5.Display.setBrightness(cfg.brightness);
