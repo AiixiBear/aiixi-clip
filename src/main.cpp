@@ -29,6 +29,9 @@
 #include <mbedtls/base64.h>  // Kugou lyric download is base64 LRC
 #include <vector>
 #include <algorithm>
+#include <time.h>
+#include <sys/time.h>
+#include <esp_sntp.h>
 
 // TLS handshake (LRCLIB) plus the poll call chain overflowed the
 // default 8KB loop stack (Guru Meditation in mbedtls ecp_mul_comb).
@@ -205,6 +208,48 @@ static String effectiveMediaUrl() {
   return "http://" + WiFi.gatewayIP().toString() + ":" + String(port);
 }
 
+// ---------------------------------------------------------------- clock
+// Taiwan time (UTC+8, no DST). NTP syncs on WiFi connect; the WebUI
+// can set the clock manually for offline/AP use. Nothing is
+// persisted: power loss resets the RTC and NTP refills it online.
+static bool ntpSyncPending = false;
+
+static void startNtp() {
+  configTzTime("CST-8", "pool.ntp.org", "time.google.com");
+  ntpSyncPending = true;
+  Serial.println("ntp: sync requested (pool.ntp.org, time.google.com)");
+}
+
+// Log once when SNTP reports a completed sync.
+static void clockService() {
+  if (!ntpSyncPending) return;
+  static uint32_t lastCheckAt = 0;
+  if (millis() - lastCheckAt < 1000) return;
+  lastCheckAt = millis();
+  if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+    ntpSyncPending = false;
+    time_t now = time(nullptr);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    Serial.printf("ntp: synced %04d-%02d-%02d %02d:%02d:%02d\n",
+                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+  }
+}
+
+static bool clockValid() { return time(nullptr) > 1700000000; }
+
+// "HH:MM" for the menu header, "--:--" while unset.
+static String clockLabel() {
+  if (!clockValid()) return "--:--";
+  time_t now = time(nullptr);
+  struct tm tmv;
+  localtime_r(&now, &tmv);
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+  return String(buf);
+}
+
 // ---------------------------------------------------------------- text
 
 // True when the UTF-8 string contains hiragana or katakana, in which
@@ -295,6 +340,19 @@ static int countWrappedLines(const String& text, int maxWidth, int fontSize,
     while (start < text.length() && text[start] == ' ') start++;
   }
   return lines > 0 ? lines : 1;
+}
+
+// Truncate with an ellipsis to fit maxWidth at the current font.
+static String truncateToWidth(const String& text, int maxWidth) {
+  auto& d = M5.Display;
+  if (d.textWidth(text) <= maxWidth) return text;
+  String out = text;
+  while (out.length() && d.textWidth(out + "…") > maxWidth) {
+    size_t i = out.length() - 1;
+    while (i > 0 && ((uint8_t)out[i] & 0xC0) == 0x80) i--;
+    out.remove(i);
+  }
+  return out + "…";
 }
 
 static void drawBattery() {
@@ -676,6 +734,7 @@ static bool serverOffsetValid = false;
 static std::vector<LyricLine> lyrics;
 static String lyricsKey;       // track identity the lyrics belong to
 static String plainLyrics;     // fallback when no synced lyrics
+static String lyricsSource = "無歌詞";  // provider shown in the menu
 static int currentLyricIdx = -2;
 static int lastCountdownSec = -1;  // interlude countdown on screen
 static String drawnTrackKey;   // identity currently on screen
@@ -693,15 +752,20 @@ static int controlMenuSel = 0;
 static uint32_t controlMenuAt = 0;  // last button press in the menu
 static int lastMenuSecond = -1;     // header time currently on screen
 static int lastMenuCountdown = -2;
+static int controlMenuScroll = 0;   // first visible item index
+static uint32_t lastMenuHeaderAt = 0;  // per-second header refresh
 static uint32_t lyricsRetryAt = 0;
 // SSE transport state (media_control /api/events?artwork=0). Polling
 // is only a fallback while SSE is down; see sseService()/musicLoop().
 static WiFiClient sseClient;
 static bool sseConnected = false;    // TCP up (headers may be pending)
 static bool sseEstablished = false;  // 200 + headers done, streaming
-static bool sseDisabled = false;     // oversized events: poll all boot
+static bool sseDisabled = false;     // oversized events: poll until
+                                     // music mode is re-entered
+static size_t sseOversizedBytes = 0; // event size that tripped it
 static bool sseRefreshPending = false;
 static bool sseFallbackLogged = false;
+static bool sseBackoffLogged = false;  // one log per backoff wait
 static bool lastSnapshotViaSse = false;
 static String sseBaseUrl;            // effectiveMediaUrl() at connect
 static uint32_t sseDownSince = 0;
@@ -1017,6 +1081,7 @@ static bool lrclibQuery(const String& url, bool isSearch) {
         if (synced[0]) parseLrc(synced);
         if (lyrics.empty() && plain[0]) plainLyrics = plain;
         ok = !lyrics.empty() || plainLyrics.length() > 0;
+        if (ok) lyricsSource = lyrics.empty() ? "純文字" : "LRCLIB";
       }
     } else {
       Serial.printf("lrclib: JSON %s after %u bytes\n", err.c_str(),
@@ -1127,6 +1192,7 @@ static bool netEaseLyrics(const String& clean, const String& artist) {
   const char* lrc = ldoc["lrc"]["lyric"] | "";
   if (lrc[0]) parseLrc(lrc);
   Serial.printf("netease: %u synced lines\n", (unsigned)lyrics.size());
+  if (!lyrics.empty()) lyricsSource = "NetEase";
   return !lyrics.empty();
 }
 
@@ -1227,12 +1293,14 @@ static bool kugouLyrics(const String& clean, const String& artist) {
   }
   free(buf);
   Serial.printf("kugou: %u synced lines\n", (unsigned)lyrics.size());
+  if (!lyrics.empty()) lyricsSource = "Kugou";
   return !lyrics.empty();
 }
 
 static void fetchLyrics() {
   lyrics.clear();
   plainLyrics = "";
+  lyricsSource = "無歌詞";
   currentLyricIdx = -2;
   lyricsKey = trackKeyOf(track);
   lyricsAttempts++;
@@ -1608,9 +1676,96 @@ static void drawProgress() {
   }
 }
 
+// ------------------------------------------------------------ menus
+// Music/BLE overlays share geometry: two header lines (title/clock,
+// then lyrics source / connection / battery) over a scrollable item
+// window. BtnB cycles (wrapping), BtnA confirms, 5s idle auto-close.
+static bool sseUp();  // defined in the SSE section below
+
+static const int MENU_BOX_W = 216;
+static const int MENU_BOX_H = 130;
+static const int MENU_VISIBLE = 7;
+static const int MENU_ROW_H = 13;
+static const int MENU_ITEMS_Y = 31;  // offset inside the box
+
+static int menuBoxX() { return (SCREEN_W - MENU_BOX_W) / 2; }
+static int menuBoxY() { return (SCREEN_H - MENU_BOX_H) / 2; }
+
+// Connection method for the status line (music wording; the BLE
+// menu passes its own label).
+static String connectionLabel() {
+  if (apMode) return "設定 AP";
+  if (WiFi.status() != WL_CONNECTED) return "WiFi 未連線";
+  String ssid = WiFi.SSID();
+  return String(sseUp() ? "SSE" : "Poll 備援") +
+         (ssid.length() ? " · " + ssid : "");
+}
+
+// Second header line: 歌詞來源 · 連線方式 (left, truncated) and
+// battery (right). Redrawn with the header once a second.
+static void drawMenuStatusLine(const String& conn) {
+  auto& d = M5.Display;
+  const int boxX = menuBoxX(), boxY = menuBoxY();
+  d.fillRect(boxX + 2, boxY + 15, MENU_BOX_W - 4, 13, 0x2104);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  int level = M5.Power.getBatteryLevel();
+  String batt = "電量 " + (level >= 0 ? String(level) + "%" : String("--%"));
+  d.setTextColor(0xBDF7, 0x2104);
+  d.setTextDatum(top_right);
+  d.drawString(batt, boxX + MENU_BOX_W - 6, boxY + 15);
+  d.setTextDatum(top_left);
+  String left = "歌詞：" + lyricsSource + " · " + conn;
+  d.drawString(truncateToWidth(left, MENU_BOX_W - 12 - d.textWidth(batt) - 6),
+               boxX + 6, boxY + 15);
+}
+
+// Scrollable item window: keeps the selection visible, wraps via
+// the caller's modulo, triangle indicators when more items exist
+// above/below. scroll is updated in place.
+static void drawMenuItems(const String* labels, int count, int sel,
+                          int& scroll) {
+  auto& d = M5.Display;
+  const int boxX = menuBoxX(), boxY = menuBoxY();
+  if (sel < scroll) scroll = sel;
+  if (sel >= scroll + MENU_VISIBLE) scroll = sel - MENU_VISIBLE + 1;
+  if (scroll > count - MENU_VISIBLE) scroll = max(0, count - MENU_VISIBLE);
+  d.fillRect(boxX + 2, boxY + MENU_ITEMS_Y - 2, MENU_BOX_W - 4,
+             MENU_VISIBLE * MENU_ROW_H + 4, 0x2104);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextDatum(top_center);
+  for (int row = 0; row < MENU_VISIBLE && scroll + row < count; row++) {
+    int i = scroll + row;
+    int y = boxY + MENU_ITEMS_Y + row * MENU_ROW_H;
+    if (i == sel) {
+      d.fillRect(boxX + 4, y - 1, MENU_BOX_W - 8, MENU_ROW_H, 0xFEA0);
+      d.setTextColor(TFT_BLACK, 0xFEA0);
+    } else {
+      d.setTextColor(TFT_WHITE, 0x2104);
+    }
+    d.drawString(labels[i], SCREEN_W / 2, y);
+  }
+  d.setTextDatum(top_left);
+  // Scroll indicators on the right edge of the item window.
+  int indX = boxX + MENU_BOX_W - 9;
+  if (scroll > 0) {
+    int y = boxY + MENU_ITEMS_Y;
+    d.fillTriangle(indX, y + 5, indX + 6, y + 5, indX + 3, y, 0xBDF7);
+  }
+  if (scroll + MENU_VISIBLE < count) {
+    int y = boxY + MENU_ITEMS_Y + MENU_VISIBLE * MENU_ROW_H - 6;
+    d.fillTriangle(indX, y, indX + 6, y, indX + 3, y + 5, 0xBDF7);
+  }
+}
+
+static void drawMenuBox() {
+  auto& d = M5.Display;
+  d.fillRect(menuBoxX(), menuBoxY(), MENU_BOX_W, MENU_BOX_H, 0x2104);
+  d.drawRect(menuBoxX(), menuBoxY(), MENU_BOX_W, MENU_BOX_H, 0x8410);
+}
+
 // ------------------------------------------------------- control menu
-// Music mode BtnB opens this overlay: BtnB cycles, BtnA confirms,
-// 5s idle auto-closes. Actions POST to media_control /api/control/*.
+// Music mode BtnB opens this overlay; actions POST to
+// media_control /api/control/*.
 
 static String formatClock(int64_t ms) {
   if (ms < 0) ms = 0;
@@ -1620,17 +1775,19 @@ static String formatClock(int64_t ms) {
   return String(buf);
 }
 
-// Menu header band: playback position / duration, plus interlude
-// countdown when in a gap. Redrawn alone when the second changes.
+// Menu header: line 1 title + position/duration (plus interlude
+// countdown) + clock; line 2 lyrics source / connection / battery.
+// Redrawn alone once a second while the menu is open.
 static void drawControlMenuHeader() {
   auto& d = M5.Display;
-  const int boxW = 156, boxH = 130;
-  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
-  d.fillRect(boxX + 2, boxY + 2, boxW - 4, 14, 0x2104);
+  const int boxX = menuBoxX(), boxY = menuBoxY();
+  d.fillRect(boxX + 2, boxY + 2, MENU_BOX_W - 4, 13, 0x2104);
   d.setFont(&lgfx::fonts::efontTW_12);
   d.setTextColor(0xBDF7, 0x2104);
   d.setTextDatum(top_left);
-  d.drawString("媒體控制", boxX + 6, boxY + 2);
+  // Clock on the left: interlude + position + clock would not fit
+  // next to a title in this width.
+  d.drawString(clockLabel(), boxX + 6, boxY + 2);
   String timeText;
   int countdown = -1;
   if (track.valid) {
@@ -1652,12 +1809,13 @@ static void drawControlMenuHeader() {
   }
   lastMenuCountdown = countdown;
   d.setTextDatum(top_right);
-  d.drawString(timeText, boxX + boxW - 6, boxY + 2);
+  d.drawString(timeText, boxX + MENU_BOX_W - 6, boxY + 2);
   d.setTextDatum(top_left);
+  drawMenuStatusLine(connectionLabel());
+  lastMenuHeaderAt = millis();
 }
 
 static void drawControlMenu() {
-  auto& d = M5.Display;
   String labels[9] = {track.isPlaying ? "暫停" : "播放",
                       "下一首",
                       "上一首",
@@ -1667,24 +1825,9 @@ static void drawControlMenu() {
                       screenTimeoutLabel(),
                       brightnessLabel(),
                       "關閉"};
-  const int boxW = 156, boxH = 130;
-  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
-  d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
-  d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
+  drawMenuBox();
   drawControlMenuHeader();
-  d.setFont(&lgfx::fonts::efontTW_12);
-  d.setTextDatum(top_center);
-  for (int i = 0; i < 9; i++) {
-    int y = boxY + 17 + i * 12;
-    if (i == controlMenuSel) {
-      d.fillRect(boxX + 4, y - 1, boxW - 8, 12, 0xFEA0);
-      d.setTextColor(TFT_BLACK, 0xFEA0);
-    } else {
-      d.setTextColor(TFT_WHITE, 0x2104);
-    }
-    d.drawString(labels[i], SCREEN_W / 2, y);
-  }
-  d.setTextDatum(top_left);
+  drawMenuItems(labels, 9, controlMenuSel, controlMenuScroll);
 }
 
 static void closeControlMenu() {
@@ -1706,6 +1849,7 @@ static void closeControlMenu() {
 static void openControlMenu() {
   controlMenuOpen = true;
   controlMenuSel = 0;
+  controlMenuScroll = 0;
   controlMenuAt = millis();
   drawControlMenu();
 }
@@ -1797,9 +1941,12 @@ static void sseDisconnect(const char* why, bool scheduleRetry) {
     sseNextAttemptAt = 0;
     sseBackoffIdx = 0;
     sseFallbackLogged = false;
+    sseBackoffLogged = false;
     return;
   }
-  if (wasUp || sseDownSince == 0) sseDownSince = millis();
+  if (wasUp || sseDownSince == 0)
+    sseDownSince = millis() ? millis() : 1;  // 0 is the sentinel
+  sseBackoffLogged = false;
   static const uint32_t kBackoff[] = {1000, 2000, 5000, 10000};
   uint32_t wait = kBackoff[sseBackoffIdx < 3 ? sseBackoffIdx : 3];
   if (sseBackoffIdx < 3) sseBackoffIdx++;
@@ -1836,10 +1983,16 @@ static bool sseFeedBodyByte(uint8_t c) {
     if (sseLine.length() > SSE_MAX_EVENT ||
         sseData.length() + sseLine.length() > SSE_MAX_EVENT) {
       // Old media_control ignoring artwork=0: events carry the
-      // base64 cover. Give up on SSE for this boot; poll instead
-      // (its streaming filter handles the big body).
-      Serial.println("sse: oversized event (>8KB), disabling SSE, "
-                     "poll fallback for this boot");
+      // base64 cover. Give up on SSE until music mode is
+      // re-entered; poll instead (its streaming filter handles
+      // the big body).
+      sseOversizedBytes = sseData.length() + sseLine.length();
+      Serial.printf("sse: oversized event (%u bytes so far, line "
+                    "%u + data %u), disabling SSE until music "
+                    "mode re-entry, poll fallback\n",
+                    (unsigned)sseOversizedBytes,
+                    (unsigned)sseLine.length(),
+                    (unsigned)sseData.length());
       sseDisabled = true;
       sseDisconnect("oversized event", false);
       return false;
@@ -1885,6 +2038,8 @@ static void sseFeed(const uint8_t* buf, size_t len) {
                           sseChunked ? "chunked" : "raw");
           } else if (line.startsWith("HTTP/")) {
             sseStatusOk = line.indexOf(" 200") >= 0;
+            if (!sseStatusOk)
+              Serial.printf("sse: HTTP status: %s\n", line.c_str());
           } else {
             String lower = line;
             lower.toLowerCase();
@@ -1954,10 +2109,13 @@ static void sseConnect() {
   Serial.printf("sse: connecting %s:%d%s/api/events?artwork=0\n",
                 host.c_str(), port, prefix.c_str());
   sseClient.stop();
-  if (sseDownSince == 0) sseDownSince = millis();  // until established
+  sseBackoffLogged = false;
+  if (sseDownSince == 0)
+    sseDownSince = millis() ? millis() : 1;  // until established
   if (!sseClient.connect(host.c_str(), (uint16_t)port, 2000)) {
     Serial.println("sse: connect failed");
-    if (sseDownSince == 0) sseDownSince = millis();
+    if (sseDownSince == 0)
+      sseDownSince = millis() ? millis() : 1;
     sseDisconnect("connect failed", true);
     return;
   }
@@ -1988,10 +2146,24 @@ static void sseService() {
     if (sseConnected) sseDisconnect("wifi down", false);
     return;
   }
-  if (sseConnected && effectiveMediaUrl() != sseBaseUrl)
+  if (sseConnected && effectiveMediaUrl() != sseBaseUrl) {
     sseDisconnect("media url changed", false);
+    // Brief pause before reconnecting so a flapping effective URL
+    // (e.g. gateway IP churn on hotspot) cannot spin a tight
+    // connect/disconnect loop; downSince keeps fallback honest.
+    sseDownSince = millis() ? millis() : 1;
+    sseNextAttemptAt = millis() + 500;
+  }
   if (!sseConnected) {
-    if ((int32_t)(millis() - sseNextAttemptAt) < 0) return;
+    int32_t waitMs = (int32_t)(sseNextAttemptAt - millis());
+    if (waitMs > 0) {
+      if (!sseBackoffLogged) {
+        sseBackoffLogged = true;
+        Serial.printf("sse: backoff, next attempt in %d ms\n",
+                      (int)waitMs);
+      }
+      return;
+    }
     sseConnect();
     return;
   }
@@ -2011,6 +2183,11 @@ static void sseService() {
   if (!sseConnected) return;
   if (!sseClient.connected() && sseClient.available() <= 0) {
     sseDisconnect("closed by server", true);
+  } else if (!sseEstablished &&
+             millis() - sseLastByteAt > 10000) {
+    // TCP accepted but headers never completed: don't sit in
+    // limbo until the 60s heartbeat timeout.
+    sseDisconnect("headers timeout", true);
   } else if (millis() - sseLastByteAt > 60000) {
     sseDisconnect("heartbeat timeout", true);
   }
@@ -2092,17 +2269,22 @@ static void musicLoop() {
     }
     if (millis() - controlMenuAt >= 5000) {
       closeControlMenu();
-    } else if (track.valid) {
-      int64_t pos = interpolatedPosition();
-      int idx = -1;
-      for (int i = 0; i < (int)lyrics.size(); i++) {
-        if (lyrics[i].timeMs <= pos) idx = i;
-        else break;
+    } else {
+      // Header ticks once a second (position, countdown, clock,
+      // connection, battery); position second changes can land
+      // between ticks, so check those too.
+      bool tick = millis() - lastMenuHeaderAt >= 1000;
+      if (!tick && track.valid) {
+        int64_t pos = interpolatedPosition();
+        int idx = -1;
+        for (int i = 0; i < (int)lyrics.size(); i++) {
+          if (lyrics[i].timeMs <= pos) idx = i;
+          else break;
+        }
+        tick = (int)(pos / 1000) != lastMenuSecond ||
+               interludeCountdown(pos, idx) != lastMenuCountdown;
       }
-      if ((int)(pos / 1000) != lastMenuSecond ||
-          interludeCountdown(pos, idx) != lastMenuCountdown) {
-        drawControlMenuHeader();
-      }
+      if (tick) drawControlMenuHeader();
     }
     return;  // menu overlay owns the screen
   }
@@ -2139,7 +2321,22 @@ static void musicLoop() {
       (fallback && millis() - lastPollAt >= pollInterval)) {
     if (fallback && !sseFallbackLogged) {
       sseFallbackLogged = true;
-      Serial.println("sse: poll fallback engaged");
+      if (sseDisabled) {
+        Serial.printf("sse: poll fallback engaged (disabled: "
+                      "oversized event %u bytes; re-enter music "
+                      "mode to retry SSE)\n",
+                      (unsigned)sseOversizedBytes);
+      } else if (sseConnected && !sseEstablished) {
+        Serial.printf("sse: poll fallback engaged (down %u ms, "
+                      "awaiting response headers)\n",
+                      (unsigned)(millis() - sseDownSince));
+      } else {
+        int32_t waitMs = (int32_t)(sseNextAttemptAt - millis());
+        Serial.printf("sse: poll fallback engaged (down %u ms, "
+                      "next attempt in %d ms)\n",
+                      (unsigned)(millis() - sseDownSince),
+                      (int)(waitMs > 0 ? waitMs : 0));
+      }
     }
     pollMusic();
     needRefresh = true;
@@ -2193,7 +2390,9 @@ static volatile bool bleConnected = false;   // set from NimBLE task
 static bool bleDirty = true;                 // page needs redraw
 static bool bleMenuOpen = false;
 static int bleMenuSel = 0;
+static int bleMenuScroll = 0;
 static uint32_t bleMenuAt = 0;
+static uint32_t lastBleMenuHeaderAt = 0;
 static uint32_t bleBatteryAt = 0;
 static String bleHint;                       // transient hint line
 static uint32_t bleHintUntil = 0;
@@ -2310,40 +2509,44 @@ static void drawBlePage() {
 static const char* BLE_MENU_LABELS[5] = {"播放/暫停", "下一首", "上一首",
                                          "音量+",     "音量-"};
 
-static void drawBleMenu() {
+// BLE menu header: line 1 title + link state + clock; line 2
+// lyrics source / connection / battery (shared status line).
+static void drawBleMenuHeader() {
   auto& d = M5.Display;
-  const int boxW = 156, boxH = 130;
-  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
-  d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
-  d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
+  const int boxX = menuBoxX(), boxY = menuBoxY();
+  d.fillRect(boxX + 2, boxY + 2, MENU_BOX_W - 4, 13, 0x2104);
   d.setFont(&lgfx::fonts::efontTW_12);
   d.setTextColor(0xBDF7, 0x2104);
   d.setTextDatum(top_left);
   d.drawString("BLE 控制", boxX + 6, boxY + 2);
   d.setTextDatum(top_right);
-  d.drawString(bleConnected ? "已連線" : "未連線", boxX + boxW - 6, boxY + 2);
-  d.setFont(&lgfx::fonts::efontTW_12);
-  d.setTextDatum(top_center);
-  for (int i = 0; i < 8; i++) {
-    int y = boxY + 18 + i * 13;
-    if (i == bleMenuSel) {
-      d.fillRect(boxX + 4, y - 1, boxW - 8, 13, 0xFEA0);
-      d.setTextColor(TFT_BLACK, 0xFEA0);
-    } else {
-      d.setTextColor(TFT_WHITE, 0x2104);
-    }
-    String label = i < 5 ? String(BLE_MENU_LABELS[i])
-                   : i == 5 ? screenTimeoutLabel()
-                   : i == 6 ? brightnessLabel()
-                            : String("關閉");
-    d.drawString(label, SCREEN_W / 2, y);
-  }
+  d.drawString(String(bleConnected ? "已連線" : "未連線") + "  " +
+                   clockLabel(),
+               boxX + MENU_BOX_W - 6, boxY + 2);
   d.setTextDatum(top_left);
+  String conn = String("BLE") + (bleConnected ? " 已連線" : " 等待配對");
+  if (apMode) conn += " · 設定 AP";
+  else if (WiFi.status() == WL_CONNECTED) conn += " · WiFi " + WiFi.SSID();
+  else conn += " · WiFi 未連線";
+  drawMenuStatusLine(conn);
+  lastBleMenuHeaderAt = millis();
+}
+
+static void drawBleMenu() {
+  String labels[8];
+  for (int i = 0; i < 5; i++) labels[i] = BLE_MENU_LABELS[i];
+  labels[5] = screenTimeoutLabel();
+  labels[6] = brightnessLabel();
+  labels[7] = "關閉";
+  drawMenuBox();
+  drawBleMenuHeader();
+  drawMenuItems(labels, 8, bleMenuSel, bleMenuScroll);
 }
 
 static void openBleMenu() {
   bleMenuOpen = true;
   bleMenuSel = 0;
+  bleMenuScroll = 0;
   bleMenuAt = millis();
   drawBleMenu();
 }
@@ -2383,7 +2586,9 @@ static void bleLoop() {
       drawBlePage();
     } else if (bleDirty) {
       bleDirty = false;
-      drawBleMenu();  // connection status in header changed
+      drawBleMenuHeader();  // connection status in header changed
+    } else if (millis() - lastBleMenuHeaderAt >= 1000) {
+      drawBleMenuHeader();  // clock / battery tick
     }
     return;
   }
@@ -3230,6 +3435,19 @@ static void handleRoot() {
           htmlEscape(cfg.webPassword) +
           "\"><button type=\"button\" onclick=\"togglePw(this)\">顯示</button></div>";
   html += "<button type=\"submit\">儲存並重新開機</button></form>";
+  html += "<h2>裝置時間</h2><p>目前時間：" +
+          (clockValid() ? clockLabel() + "（台灣時間）"
+                        : String("尚未同步")) +
+          "。連上 WiFi 後會以 NTP 自動同步；離線或設定熱點時可手動設定，"
+          "之後連上網路 NTP 會覆寫。時間不儲存，斷電重開需重新同步。</p>"
+          "<form method=\"POST\" action=\"/time\">"
+          "<label>手動設定時間</label>"
+          "<input name=\"datetime\" type=\"datetime-local\" step=\"1\">"
+          "<button type=\"button\" onclick=\"fillNow(this)\">帶入瀏覽器時間</button> "
+          "<button type=\"submit\">設定時間</button></form>"
+          "<script>function fillNow(b){var d=new Date();"
+          "d.setMinutes(d.getMinutes()-d.getTimezoneOffset());"
+          "b.form.datetime.value=d.toISOString().slice(0,19);}</script>";
   html += "<h2>上傳 GIF / 照片</h2>"
           "<form id=\"upform\" method=\"POST\" action=\"/upload\" enctype=\"multipart/form-data\">"
           "<input type=\"file\" id=\"upfile\" name=\"file\" accept=\".gif,.jpg,.jpeg,.png,.webp\">"
@@ -3372,6 +3590,48 @@ static void handleUploadData() {
   }
 }
 
+// Manual clock set from the WebUI (offline/AP use). The value is
+// local Taiwan time from a datetime-local input; NTP overwrites it
+// once the device is back online.
+static void handleSetTime() {
+  if (!requireAuth()) return;
+  String v = server.arg("datetime");
+  int year, mon, day, hour, min, sec = 0;
+  int n = sscanf(v.c_str(), "%d-%d-%dT%d:%d:%d", &year, &mon, &day,
+                 &hour, &min, &sec);
+  bool ok = n >= 5 && year >= 2024 && year <= 2100 && mon >= 1 &&
+            mon <= 12 && day >= 1 && day <= 31 && hour >= 0 &&
+            hour <= 23 && min >= 0 && min <= 59 && sec >= 0 && sec <= 59;
+  if (ok) {
+    struct tm tmv = {};
+    tmv.tm_year = year - 1900;
+    tmv.tm_mon = mon - 1;
+    tmv.tm_mday = day;
+    tmv.tm_hour = hour;
+    tmv.tm_min = min;
+    tmv.tm_sec = sec;
+    tmv.tm_isdst = -1;
+    time_t epoch = mktime(&tmv);
+    // Reject normalised dates (e.g. Feb 30 rolling into March).
+    ok = epoch > 0 && tmv.tm_year == year - 1900 &&
+         tmv.tm_mon == mon - 1 && tmv.tm_mday == day;
+    if (ok) {
+      struct timeval tv = {epoch, 0};
+      settimeofday(&tv, nullptr);
+      Serial.printf("clock: manually set %04d-%02d-%02d %02d:%02d:%02d\n",
+                    year, mon, day, hour, min, sec);
+    }
+  }
+  if (!ok) {
+    server.send(400, "text/html; charset=utf-8",
+                "<meta charset=\"utf-8\"><p>時間格式不正確。</p>"
+                "<p><a href=\"/\">回設定頁</a></p>");
+    return;
+  }
+  server.sendHeader("Location", "/");
+  server.send(303, "text/plain", "");
+}
+
 static void handleDelete() {
   if (!requireAuth()) return;
   String name = sanitizeFilename(server.arg("name"));
@@ -3393,6 +3653,7 @@ static void startWebServer() {
             },
             handleUploadData);
   server.on("/delete", HTTP_GET, handleDelete);
+  server.on("/time", HTTP_POST, handleSetTime);
   server.onNotFound([]() {
     if (!requireAuth()) return;
     server.sendHeader("Location", "/");
@@ -3434,6 +3695,7 @@ static bool tryConnectProfile(int profile, uint32_t timeoutMs) {
                 WiFi.localIP().toString().c_str(),
                 effectiveMediaUrl().c_str());
   startMdns();
+  startNtp();
   return true;
 }
 
@@ -3475,6 +3737,7 @@ static void wifiReconnectLoop() {
                     effectiveMediaUrl().c_str());
       musicDirty = true;
       startMdns();
+      startNtp();
     }
     return;
   }
@@ -3512,19 +3775,6 @@ static int wifiMenuSel = 0;        // index into wifiMenuItems
 static int wifiMenuItems[MAX_WIFI_PROFILES + 1];  // profile idx, -1 = close
 static int wifiMenuCount = 0;
 static uint32_t wifiMenuAt = 0;
-
-static String truncateToWidth(const String& text, int maxWidth) {
-  auto& d = M5.Display;
-  if (d.textWidth(text) <= maxWidth) return text;
-  String out = text;
-  while (out.length() && d.textWidth(out + "…") > maxWidth) {
-    // Drop the last UTF-8 character.
-    size_t i = out.length() - 1;
-    while (i > 0 && ((uint8_t)out[i] & 0xC0) == 0x80) i--;
-    out.remove(i);
-  }
-  return out + "…";
-}
 
 static void drawWifiMenu() {
   auto& d = M5.Display;
@@ -3633,6 +3883,8 @@ void setup() {
   M5.begin(m5cfg);
   Serial.begin(115200);
 
+  setenv("TZ", "CST-8", 1);  // Taiwan time, also for manual clock set
+  tzset();
   loadConfig();
   M5.Display.setRotation(cfg.rotation);  // landscape 240x135, maybe flipped
   M5.Display.setBrightness(cfg.brightness);
@@ -3700,6 +3952,7 @@ static void wakeScreen() {
 void loop() {
   M5.update();
   server.handleClient();
+  clockService();
   // Screen timeout: any button press counts as activity; while off,
   // a press only wakes (consumed, no action).
   if (screenOff) {
@@ -3767,6 +4020,19 @@ void loop() {
     drawnTrackKey = "";
     if (cfg.mode != 2) bleStop();  // BLE stack only lives in BLE mode
     if (cfg.mode != 1) sseDisconnect("mode switch", false);
+    if (cfg.mode == 1 && sseDisabled) {
+      // Oversized-event disable lasts one music-mode session, not
+      // the whole boot: re-entering retries SSE once (it will
+      // re-disable itself if events are still oversized).
+      Serial.println("sse: re-enabled on music mode entry");
+      sseDisabled = false;
+      sseOversizedBytes = 0;
+      sseDownSince = 0;
+      sseNextAttemptAt = 0;
+      sseBackoffIdx = 0;
+      sseFallbackLogged = false;
+      sseBackoffLogged = false;
+    }
   } else if (M5.BtnB.wasClicked()) {
     if (cfg.mode == 0) mediaNext();
     else if (cfg.mode == 1) openControlMenu();
