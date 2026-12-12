@@ -1989,26 +1989,150 @@ function refreshEditorInfo(){
   box.style.width=(c.w/gifState.width*100)+'%';
   box.style.height=(c.h/gifState.height*100)+'%';
 }
-var previewTimer=null;
-function startPreview(){
-  stopPreview();
-  var cv=$('preview'),ctx=cv.getContext('2d');
-  var scale=Math.min(1,640/gifState.width);
-  cv.width=Math.round(gifState.width*scale);
-  cv.height=Math.round(gifState.height*scale);
-  var tmp=document.createElement('canvas');
-  tmp.width=gifState.width;tmp.height=gifState.height;
-  var tctx=tmp.getContext('2d'),i=0;
-  function draw(){
-    var fr=gifState.frames[i];
-    tctx.putImageData(new ImageData(fr.data,gifState.width,gifState.height),0,0);
-    ctx.drawImage(tmp,0,0,cv.width,cv.height);
-    previewTimer=setTimeout(function(){i=(i+1)%gifState.frames.length;draw();},
-      Math.max(20,fr.delay*10));
-  }
-  draw();
+// ---- shared encode/preview pipeline ----
+// fps cap: merge frames until accumulated delay reaches interval
+function mergeFrames(srcFrames,fpsCap){
+  if(!(fpsCap>0))return srcFrames;
+  var minMs=1000/fpsCap,acc=0,cur=null,merged=[];
+  srcFrames.forEach(function(fr){
+    if(!cur){cur={data:fr.data,delay:fr.delay};acc=fr.delay*10;return;}
+    if(acc<minMs){cur.delay+=fr.delay;acc+=fr.delay*10;}
+    else{merged.push(cur);cur={data:fr.data,delay:fr.delay};acc=fr.delay*10;}
+  });
+  if(cur)merged.push(cur);
+  return merged;
 }
-function stopPreview(){if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}}
+function quantizeIndices(data,w,h,palette,map,dither){
+  var idx=new Uint8Array(w*h);
+  if(dither){
+    var buf=new Float32Array(data.length);
+    for(var j=0;j<data.length;j++)buf[j]=data[j];
+    for(var yy=0;yy<h;yy++)for(var xx=0;xx<w;xx++){
+      var o=(yy*w+xx)*4;
+      var r=Math.max(0,Math.min(255,buf[o])),
+          g=Math.max(0,Math.min(255,buf[o+1])),
+          b=Math.max(0,Math.min(255,buf[o+2]));
+      var ci=map(r,g,b);idx[yy*w+xx]=ci;
+      var er=r-palette[ci][0],eg=g-palette[ci][1],eb=b-palette[ci][2];
+      function spread(nx,ny,f){
+        if(nx<0||nx>=w||ny>=h)return;
+        var no=(ny*w+nx)*4;
+        buf[no]+=er*f;buf[no+1]+=eg*f;buf[no+2]+=eb*f;
+      }
+      spread(xx+1,yy,7/16);spread(xx-1,yy+1,3/16);
+      spread(xx,yy+1,5/16);spread(xx+1,yy+1,1/16);
+    }
+  }else{
+    for(var k=0;k<idx.length;k++)
+      idx[k]=map(data[k*4],data[k*4+1],data[k*4+2]);
+  }
+  return idx;
+}
+function paletteFromScaled(scaled,outW,outH,maxColors){
+  var samples=[],stepN=Math.max(1,Math.floor(outW*outH*scaled.length/60000));
+  scaled.forEach(function(fr){
+    for(var px=0;px<outW*outH;px+=stepN){
+      var o=px*4;samples.push([fr.data[o],fr.data[o+1],fr.data[o+2]]);
+    }
+  });
+  return buildPalette(samples,maxColors);
+}
+// ---- realtime preview: same pipeline as encode ----
+// merged (fps cap) -> palette sampled from cropped/scaled output ->
+// quantized frames at preview resolution (backing width follows the
+// output width so pixelation is visible), crop overlay unchanged.
+var previewTimer=null,pvGen=0,pvDebounce=null;
+function stopPreview(){
+  if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}
+  if(pvDebounce){clearTimeout(pvDebounce);pvDebounce=null;}
+  pvGen++;
+}
+function schedulePreviewRebuild(){
+  if(!gifState)return;
+  if(pvDebounce)clearTimeout(pvDebounce);
+  pvDebounce=setTimeout(rebuildPreview,250);
+}
+function startPreview(){rebuildPreview();}
+function rebuildPreview(){
+  if(!gifState)return;
+  var gen=++pvGen;
+  var outW=parseInt($('outw').value,10),outH=outHeight();
+  var maxColors=parseInt($('colors').value,10);
+  var fpsCap=parseInt($('fpscap').value,10);
+  var dither=$('dither').checked,c={x:gifState.crop.x,y:gifState.crop.y,
+    w:gifState.crop.w,h:gifState.crop.h};
+  var W=gifState.width,H=gifState.height;
+  var merged=mergeFrames(gifState.frames,fpsCap);
+  $('pvmsg').textContent='處理預覽中…';
+  // scale+crop merged frames to output size (for palette, as encode)
+  var src=document.createElement('canvas');src.width=W;src.height=H;
+  var sctx=src.getContext('2d');
+  var dst=document.createElement('canvas');dst.width=outW;dst.height=outH;
+  var dctx=dst.getContext('2d');dctx.imageSmoothingQuality='high';
+  var scaled=[],i=0;
+  function stepScale(){
+    if(gen!==pvGen)return;
+    var end=Math.min(merged.length,i+4);
+    for(;i<end;i++){
+      sctx.putImageData(new ImageData(merged[i].data,W,H),0,0);
+      dctx.drawImage(src,c.x,c.y,c.w,c.h,0,0,outW,outH);
+      scaled.push({data:dctx.getImageData(0,0,outW,outH).data,delay:merged[i].delay});
+    }
+    if(i<merged.length){setTimeout(stepScale,0);return;}
+    var palette=paletteFromScaled(scaled,outW,outH,maxColors);
+    var map=makeMapper(palette);
+    // preview backing resolution follows output width (pixelation sim)
+    var bw=Math.max(120,Math.min(640,Math.round(outW*W/c.w)));
+    var bh=Math.max(1,Math.round(bw*H/W));
+    var useCache=bw*bh*4*merged.length<=48*1024*1024;
+    var pv=document.createElement('canvas');pv.width=bw;pv.height=bh;
+    var pctx=pv.getContext('2d');pctx.imageSmoothingQuality='high';
+    function quantizePreviewFrame(fr){
+      sctx.putImageData(new ImageData(fr.data,W,H),0,0);
+      pctx.drawImage(src,0,0,bw,bh);
+      var img=pctx.getImageData(0,0,bw,bh);
+      var idx=quantizeIndices(img.data,bw,bh,palette,map,dither);
+      var out=new Uint8ClampedArray(bw*bh*4);
+      for(var k=0;k<idx.length;k++){
+        var col=palette[idx[k]],o=k*4;
+        out[o]=col[0];out[o+1]=col[1];out[o+2]=col[2];out[o+3]=255;
+      }
+      return new ImageData(out,bw,bh);
+    }
+    var cache=useCache?new Array(merged.length):null,j=0;
+    function stepQuant(){
+      if(gen!==pvGen)return;
+      if(useCache){
+        var end2=Math.min(merged.length,j+2);
+        for(;j<end2;j++)cache[j]=quantizePreviewFrame(merged[j]);
+        if(j<merged.length){setTimeout(stepQuant,0);return;}
+      }
+      play();
+    }
+    function play(){
+      if(gen!==pvGen)return;
+      $('pvmsg').textContent='預覽即時套用：'+palette.length+' 色，'+
+        merged.length+' 幀'+(fpsCap>0?'（上限 '+fpsCap+' fps）':'')+
+        '，輸出 '+outW+'×'+outH;
+      var cv=$('preview'),ctx=cv.getContext('2d');
+      cv.width=bw;cv.height=bh;
+      if(previewTimer)clearTimeout(previewTimer);
+      var fi=0;
+      function draw(){
+        if(gen!==pvGen)return;
+        var img=useCache?cache[fi]:quantizePreviewFrame(merged[fi]);
+        ctx.putImageData(img,0,0);
+        var dly=merged[fi].delay;
+        previewTimer=setTimeout(function(){
+          fi=(fi+1)%merged.length;draw();
+        },Math.max(20,dly*10));
+      }
+      draw();
+    }
+    stepQuant();
+  }
+  stepScale();
+}
 function defaultCrop(){
   var W=gifState.width,H=gifState.height,ratio=240/135,w,h;
   if(W/H>ratio){h=H;w=H*ratio;}else{w=W;h=W/ratio;}
@@ -2040,6 +2164,7 @@ $('upfile').addEventListener('change',function(){
       if(c.y+c.h>gifState.height){c.h=gifState.height-c.y;c.w=c.h*ratio;}
     }
     refreshEditorInfo();
+    if(id!=='lockratio')schedulePreviewRebuild();
   });
 });
 // crop drag: move + 4 corner handles, pointer events (mouse + touch)
@@ -2081,18 +2206,18 @@ $('upfile').addEventListener('change',function(){
       c.x=Math.min(x1,x2);c.y=Math.min(y1,y2);
       c.w=Math.abs(x2-x1);c.h=Math.abs(y2-y1);
     }
-    clampCrop();refreshEditorInfo();
+    clampCrop();refreshEditorInfo();schedulePreviewRebuild();
   });
   window.addEventListener('pointerup',function(){drag=null;});
 })();
 $('cropfull').addEventListener('click',function(){
   if(!gifState)return;
   gifState.crop={x:0,y:0,w:gifState.width,h:gifState.height};
-  $('lockratio').checked=false;refreshEditorInfo();
+  $('lockratio').checked=false;refreshEditorInfo();schedulePreviewRebuild();
 });
 $('crop169').addEventListener('click',function(){
   if(!gifState)return;
-  $('lockratio').checked=true;defaultCrop();refreshEditorInfo();
+  $('lockratio').checked=true;defaultCrop();refreshEditorInfo();schedulePreviewRebuild();
 });
 function processAndUpload(){
   if(!gifState)return;
@@ -2100,17 +2225,7 @@ function processAndUpload(){
   var maxColors=parseInt($('colors').value,10);
   var fpsCap=parseInt($('fpscap').value,10);
   var dither=$('dither').checked,c=gifState.crop;
-  // fps cap: merge frames until accumulated delay reaches interval
-  var srcFrames=gifState.frames,merged=[];
-  if(fpsCap>0){
-    var minMs=1000/fpsCap,acc=0,cur=null;
-    srcFrames.forEach(function(fr){
-      if(!cur){cur={data:fr.data,delay:fr.delay};acc=fr.delay*10;return;}
-      if(acc<minMs){cur.delay+=fr.delay;acc+=fr.delay*10;}
-      else{merged.push(cur);cur={data:fr.data,delay:fr.delay};acc=fr.delay*10;}
-    });
-    if(cur)merged.push(cur);
-  }else merged=srcFrames;
+  var merged=mergeFrames(gifState.frames,fpsCap);
   msg.textContent='處理中… 0/'+merged.length+' 幀';
   // scale+crop each frame to output size (chunked to keep UI alive)
   var src=document.createElement('canvas');
@@ -2128,40 +2243,11 @@ function processAndUpload(){
     }
     msg.textContent='處理中… '+i+'/'+merged.length+' 幀';
     if(i<merged.length){setTimeout(step,0);return;}
-    // palette from sampled output pixels
-    var samples=[],stepN=Math.max(1,Math.floor(outW*outH*scaled.length/60000));
-    scaled.forEach(function(fr){
-      for(var px=0;px<outW*outH;px+=stepN){
-        var o=px*4;samples.push([fr.data[o],fr.data[o+1],fr.data[o+2]]);
-      }
-    });
-    var palette=buildPalette(samples,maxColors);
+    var palette=paletteFromScaled(scaled,outW,outH,maxColors);
     var map=makeMapper(palette);
     var frames=scaled.map(function(fr){
-      var idx=new Uint8Array(outW*outH);
-      if(dither){
-        var buf=new Float32Array(fr.data.length);
-        for(var j=0;j<fr.data.length;j++)buf[j]=fr.data[j];
-        for(var yy=0;yy<outH;yy++)for(var xx=0;xx<outW;xx++){
-          var o=(yy*outW+xx)*4;
-          var r=Math.max(0,Math.min(255,buf[o])),
-              g=Math.max(0,Math.min(255,buf[o+1])),
-              b=Math.max(0,Math.min(255,buf[o+2]));
-          var ci=map(r,g,b);idx[yy*outW+xx]=ci;
-          var er=r-palette[ci][0],eg=g-palette[ci][1],eb=b-palette[ci][2];
-          function spread(nx,ny,f){
-            if(nx<0||nx>=outW||ny>=outH)return;
-            var no=(ny*outW+nx)*4;
-            buf[no]+=er*f;buf[no+1]+=eg*f;buf[no+2]+=eb*f;
-          }
-          spread(xx+1,yy,7/16);spread(xx-1,yy+1,3/16);
-          spread(xx,yy+1,5/16);spread(xx+1,yy+1,1/16);
-        }
-      }else{
-        for(var k=0;k<idx.length;k++)
-          idx[k]=map(fr.data[k*4],fr.data[k*4+1],fr.data[k*4+2]);
-      }
-      return {indices:idx,delay:fr.delay};
+      return {indices:quantizeIndices(fr.data,outW,outH,palette,map,dither),
+              delay:fr.delay};
     });
     var blob=encodeGif(outW,outH,frames,palette);
     msg.textContent='處理完成：'+outW+'×'+outH+'，'+frames.length+' 幀，'+
@@ -2234,9 +2320,9 @@ static void handleRoot() {
           "<input type=\"file\" id=\"upfile\" name=\"file\" accept=\".gif,.jpg,.jpeg\">"
           "<button type=\"submit\">直接上傳原檔</button></form>"
           "<div id=\"editor\" style=\"display:none\">"
-          "<p id=\"cropinfo\"></p>"
+          "<p id=\"cropinfo\"></p><p id=\"pvmsg\"></p>"
           "<div id=\"cropwrap\" style=\"position:relative;line-height:0;touch-action:none\">"
-          "<canvas id=\"preview\" style=\"width:100%;background:#000\"></canvas>"
+          "<canvas id=\"preview\" style=\"width:100%;background:#000;image-rendering:pixelated\"></canvas>"
           "<div id=\"cropbox\" style=\"position:absolute;border:2px solid #faea4e;box-sizing:border-box;cursor:move\">"
           "<span class=\"hdl\" data-h=\"nw\" style=\"left:-9px;top:-9px;cursor:nwse-resize\"></span>"
           "<span class=\"hdl\" data-h=\"ne\" style=\"right:-9px;top:-9px;cursor:nesw-resize\"></span>"
