@@ -58,6 +58,7 @@ struct Config {
   String mediaKey;
   String webPassword;  // empty = WebUI has no auth (avoid lockout)
   uint8_t brightness = 180;
+  uint16_t screenTimeoutSec = 0;  // 0 = never (default)
   uint8_t rotation = 1;  // 1 = normal landscape, 3 = flipped 180
   uint8_t mode = 0;  // 0 = media, 1 = music, 2 = BLE remote
 };
@@ -81,6 +82,7 @@ static void saveConfig() {
   prefs.putString("media_key", cfg.mediaKey);
   prefs.putString("web_pass", cfg.webPassword);
   prefs.putUChar("brightness", cfg.brightness);
+  prefs.putUShort("scr_timeout", cfg.screenTimeoutSec);
   prefs.putUChar("rotation", cfg.rotation);
   prefs.end();
 }
@@ -109,6 +111,7 @@ static void loadConfig() {
   cfg.mediaKey = prefs.getString("media_key", "");
   cfg.webPassword = prefs.getString("web_pass", "");
   cfg.brightness = prefs.getUChar("brightness", cfg.brightness);
+  cfg.screenTimeoutSec = prefs.getUShort("scr_timeout", 0);
   cfg.rotation = prefs.getUChar("rotation", cfg.rotation);
   if (cfg.rotation != 1 && cfg.rotation != 3) cfg.rotation = 1;
   cfg.mode = prefs.getUChar("mode", 0);
@@ -131,6 +134,57 @@ static void saveRotation() {
   prefs.begin("aiixi-clip", false);
   prefs.putUChar("rotation", cfg.rotation);
   prefs.end();
+}
+
+// ------------------------------------------------- screen timeout/brightness
+// Adjustable from the music/BLE menus and the WebUI; persisted in NVS.
+static bool screenOff = false;
+static uint32_t lastActivityAt = 0;  // last button press (screen timeout)
+static bool suppressButtons = false;  // swallow the wake-up press
+
+static void saveDisplaySettings() {
+  prefs.begin("aiixi-clip", false);
+  prefs.putUChar("brightness", cfg.brightness);
+  prefs.putUShort("scr_timeout", cfg.screenTimeoutSec);
+  prefs.end();
+}
+
+static String screenTimeoutLabel() {
+  switch (cfg.screenTimeoutSec) {
+    case 30: return "熄屏：30秒";
+    case 60: return "熄屏：1分鐘";
+    case 180: return "熄屏：3分鐘";
+    case 300: return "熄屏：5分鐘";
+    default: return "熄屏：關";
+  }
+}
+
+static void cycleScreenTimeout() {
+  static const uint16_t kOptions[] = {0, 30, 60, 180, 300};
+  int next = 0;
+  for (int i = 0; i < 5; i++) {
+    if (kOptions[i] == cfg.screenTimeoutSec) next = (i + 1) % 5;
+  }
+  cfg.screenTimeoutSec = kOptions[next];
+  saveDisplaySettings();
+  Serial.printf("display: screen timeout %u s\n", cfg.screenTimeoutSec);
+}
+
+static String brightnessLabel() {
+  int pct = (cfg.brightness * 100 + 127) / 255;
+  return "亮度：" + String(pct) + "%";
+}
+
+static void cycleBrightness() {
+  static const uint8_t kLevels[] = {51, 102, 153, 204, 255};  // 20..100%
+  uint8_t next = kLevels[0];
+  for (int i = 0; i < 5; i++) {
+    if (kLevels[i] > cfg.brightness + 5) { next = kLevels[i]; break; }
+  }
+  cfg.brightness = next;
+  M5.Display.setBrightness(cfg.brightness);
+  saveDisplaySettings();
+  Serial.printf("display: brightness %u\n", cfg.brightness);
 }
 
 // media_control base URL for the current connection. On a hotspot-type
@@ -529,7 +583,7 @@ static void showMediaFile() {
 }
 
 static void mediaLoop() {
-  if (uploadActive) return;  // keep the loop free for the upload
+  if (uploadActive || screenOff) return;  // paused while screen is off
   if (mediaDirty) {
     mediaDirty = false;
     refreshMediaList();
@@ -1575,24 +1629,26 @@ static void drawControlMenuHeader() {
 
 static void drawControlMenu() {
   auto& d = M5.Display;
-  String labels[7] = {track.isPlaying ? "暫停" : "播放",
+  String labels[9] = {track.isPlaying ? "暫停" : "播放",
                       "下一首",
                       "上一首",
                       String(musicDisplayMode == 0 ? "● " : "") + "一般顯示",
                       String(musicDisplayMode == 1 ? "● " : "") + "全螢幕歌詞",
                       String(musicDisplayMode == 2 ? "● " : "") + "全螢幕歌名",
+                      screenTimeoutLabel(),
+                      brightnessLabel(),
                       "關閉"};
   const int boxW = 156, boxH = 130;
   const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
   d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
   d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
   drawControlMenuHeader();
-  d.setFont(&lgfx::fonts::efontTW_14);
+  d.setFont(&lgfx::fonts::efontTW_12);
   d.setTextDatum(top_center);
-  for (int i = 0; i < 7; i++) {
-    int y = boxY + 18 + i * 16;
+  for (int i = 0; i < 9; i++) {
+    int y = boxY + 17 + i * 12;
     if (i == controlMenuSel) {
-      d.fillRect(boxX + 4, y - 1, boxW - 8, 15, 0xFEA0);
+      d.fillRect(boxX + 4, y - 1, boxW - 8, 12, 0xFEA0);
       d.setTextColor(TFT_BLACK, 0xFEA0);
     } else {
       d.setTextColor(TFT_WHITE, 0x2104);
@@ -1649,13 +1705,20 @@ static void sendMediaControl(const char* action) {
 
 static void executeControlMenu() {
   int sel = controlMenuSel;
+  if (sel == 6 || sel == 7) {  // cycle in place, menu stays open
+    if (sel == 6) cycleScreenTimeout();
+    else cycleBrightness();
+    controlMenuAt = millis();
+    drawControlMenu();
+    return;
+  }
   if (sel >= 3 && sel <= 5) {  // display layout items
     musicDisplayMode = sel - 3;
     closeControlMenu();  // redraws in the new layout
     return;
   }
   closeControlMenu();
-  if (sel == 6) return;  // 關閉
+  if (sel == 8) return;  // 關閉
   const char* action = sel == 0 ? (track.isPlaying ? "pause" : "play")
                        : sel == 1 ? "next"
                                   : "previous";
@@ -1675,6 +1738,14 @@ static void executeControlMenu() {
 
 static void musicLoop() {
   if (uploadActive) return;  // keep the loop free for the upload
+  if (screenOff) {
+    // Slow poll only; no redraws or lyric fetches until wake.
+    if (millis() - lastPollAt >= 5000 &&
+        WiFi.status() == WL_CONNECTED && !apMode) {
+      pollMusic();
+    }
+    return;
+  }
   if (controlMenuOpen) {
     if (millis() - controlMenuAt >= 5000) {
       closeControlMenu();
@@ -1911,8 +1982,8 @@ static void drawBlePage() {
   bleDirty = false;
 }
 
-static const char* BLE_MENU_LABELS[6] = {"播放/暫停", "下一首", "上一首",
-                                         "音量+",     "音量-",   "關閉"};
+static const char* BLE_MENU_LABELS[5] = {"播放/暫停", "下一首", "上一首",
+                                         "音量+",     "音量-"};
 
 static void drawBleMenu() {
   auto& d = M5.Display;
@@ -1926,17 +1997,21 @@ static void drawBleMenu() {
   d.drawString("BLE 控制", boxX + 6, boxY + 2);
   d.setTextDatum(top_right);
   d.drawString(bleConnected ? "已連線" : "未連線", boxX + boxW - 6, boxY + 2);
-  d.setFont(&lgfx::fonts::efontTW_14);
+  d.setFont(&lgfx::fonts::efontTW_12);
   d.setTextDatum(top_center);
-  for (int i = 0; i < 6; i++) {
-    int y = boxY + 20 + i * 18;
+  for (int i = 0; i < 8; i++) {
+    int y = boxY + 18 + i * 13;
     if (i == bleMenuSel) {
-      d.fillRect(boxX + 4, y - 1, boxW - 8, 16, 0xFEA0);
+      d.fillRect(boxX + 4, y - 1, boxW - 8, 13, 0xFEA0);
       d.setTextColor(TFT_BLACK, 0xFEA0);
     } else {
       d.setTextColor(TFT_WHITE, 0x2104);
     }
-    d.drawString(BLE_MENU_LABELS[i], SCREEN_W / 2, y);
+    String label = i < 5 ? String(BLE_MENU_LABELS[i])
+                   : i == 5 ? screenTimeoutLabel()
+                   : i == 6 ? brightnessLabel()
+                            : String("關閉");
+    d.drawString(label, SCREEN_W / 2, y);
   }
   d.setTextDatum(top_left);
 }
@@ -1950,6 +2025,13 @@ static void openBleMenu() {
 
 static void executeBleMenu() {
   int sel = bleMenuSel;
+  if (sel == 5 || sel == 6) {  // cycle in place, menu stays open
+    if (sel == 5) cycleScreenTimeout();
+    else cycleBrightness();
+    bleMenuAt = millis();
+    drawBleMenu();
+    return;
+  }
   bleMenuOpen = false;
   if (sel < 5) {
     static const uint16_t keys[5] = {BLE_KEY_PLAY_PAUSE, BLE_KEY_NEXT,
@@ -1969,6 +2051,7 @@ static void executeBleMenu() {
 static void bleLoop() {
   if (uploadActive) return;
   if (!bleActive) bleStart();
+  if (screenOff) return;  // HID stays up; page redraws on wake
   if (bleMenuOpen) {
     if (millis() - bleMenuAt >= 5000) {
       bleMenuOpen = false;
@@ -2798,6 +2881,19 @@ static void handleRoot() {
           htmlEscape(cfg.mediaKey) +
           "\"><button type=\"button\" onclick=\"togglePw(this)\">顯示</button></div>";
   html += "<label>亮度 (10-255)</label><input name=\"brightness\" type=\"number\" min=\"10\" max=\"255\" value=\"" + String(cfg.brightness) + "\">";
+  html += "<label>熄屏時間（無操作後自動熄屏，按任意鍵喚醒）</label>"
+          "<select name=\"screen_timeout\">";
+  {
+    static const uint16_t kTimeouts[] = {0, 30, 60, 180, 300};
+    static const char* kTimeoutNames[] = {"關（預設）", "30 秒", "1 分鐘",
+                                          "3 分鐘", "5 分鐘"};
+    for (int i = 0; i < 5; i++) {
+      html += String("<option value=\"") + String(kTimeouts[i]) + "\"" +
+              (cfg.screenTimeoutSec == kTimeouts[i] ? " selected" : "") +
+              ">" + kTimeoutNames[i] + "</option>";
+    }
+  }
+  html += "</select>";
   html += "<label>螢幕方向</label><select name=\"rotation\">";
   html += String("<option value=\"1\"") +
           (cfg.rotation == 3 ? "" : " selected") + ">正常</option>";
@@ -2891,6 +2987,11 @@ static void handleSave() {
   cfg.mediaKey = server.arg("media_key");
   int b = server.arg("brightness").toInt();
   if (b >= 10 && b <= 255) cfg.brightness = b;
+  {
+    int t = server.arg("screen_timeout").toInt();
+    cfg.screenTimeoutSec =
+        (t == 30 || t == 60 || t == 180 || t == 300) ? t : 0;
+  }
   cfg.rotation = server.arg("rotation") == "3" ? 3 : 1;
   saveConfig();
   server.send(200, "text/html; charset=utf-8",
@@ -3231,6 +3332,7 @@ void setup() {
   mediaDirty = true;
   musicDirty = true;
   bleDirty = true;
+  lastActivityAt = millis();
 }
 
 // BtnB long press: flip the screen 180 degrees so the device can be
@@ -3256,9 +3358,46 @@ static void toggleRotation() {
   Serial.printf("display: rotation %u\n", cfg.rotation);
 }
 
+static void wakeScreen() {
+  screenOff = false;
+  suppressButtons = true;  // the wake press must not trigger an action
+  M5.Display.wakeup();
+  M5.Display.setBrightness(cfg.brightness);
+  closeGif();
+  mediaDirty = true;
+  musicDirty = true;
+  bleDirty = true;
+  drawnTrackKey = "";
+  lastActivityAt = millis();
+  Serial.println("display: wake");
+}
+
 void loop() {
   M5.update();
   server.handleClient();
+  // Screen timeout: any button press counts as activity; while off,
+  // a press only wakes (consumed, no action).
+  if (screenOff) {
+    if (M5.BtnA.isPressed() || M5.BtnB.isPressed()) wakeScreen();
+  } else if (M5.BtnA.isPressed() || M5.BtnB.isPressed()) {
+    lastActivityAt = millis();
+  }
+  if (suppressButtons) {
+    if (!M5.BtnA.isPressed() && !M5.BtnB.isPressed()) {
+      suppressButtons = false;
+    }
+    delay(1);
+    return;  // swallow click/hold events from the wake press
+  }
+  if (!screenOff && cfg.screenTimeoutSec > 0 && !uploadActive &&
+      millis() - lastActivityAt >= (uint32_t)cfg.screenTimeoutSec * 1000) {
+    screenOff = true;
+    controlMenuOpen = false;
+    bleMenuOpen = false;
+    wifiMenuOpen = false;
+    M5.Display.sleep();
+    Serial.println("display: screen off (timeout)");
+  }
   // BLE mode is offline-first: no WiFi reconnect attempts (an
   // already-connected WiFi stays up for the WebUI).
   if (cfg.mode != 2) wifiReconnectLoop();
@@ -3277,7 +3416,7 @@ void loop() {
     }
   } else if (controlMenuOpen) {
     if (M5.BtnB.wasClicked()) {
-      controlMenuSel = (controlMenuSel + 1) % 7;
+      controlMenuSel = (controlMenuSel + 1) % 9;
       controlMenuAt = millis();
       drawControlMenu();
     } else if (M5.BtnA.wasClicked()) {
@@ -3285,7 +3424,7 @@ void loop() {
     }
   } else if (bleMenuOpen) {
     if (M5.BtnB.wasClicked()) {
-      bleMenuSel = (bleMenuSel + 1) % 6;
+      bleMenuSel = (bleMenuSel + 1) % 8;
       bleMenuAt = millis();
       drawBleMenu();
     } else if (M5.BtnA.wasClicked()) {
