@@ -5,7 +5,7 @@
 ## 功能
 
 - **GIF / 照片模式**：全螢幕播放 LittleFS `/media/` 裡的 `.gif`、`.jpg`。GIF 在裝置上即時解碼（AnimatedGIF），自動縮放填滿 240×135；照片每 10 秒自動換下一張。
-- **音樂模式**：每 1 秒向 media_control 的 `/api/state` 抓目前播放，歌名／歌手、同步歌詞（目前一行高亮＋下一行）、底部進度條（輪詢間隔內本地插值）。
+- **音樂模式**：以 SSE（`/api/events?artwork=0`）即時接收 media_control 推送的播放狀態（斷線自動退回輪詢），歌名／歌手、同步歌詞（目前一行高亮＋下一行）、底部進度條（輪詢間隔內本地插值）。
 - **歌詞**：換歌時依序向 [LRCLIB](https://lrclib.net) → 網易雲音樂（NetEase）→ 酷狗（Kugou）查同步歌詞（LRC），以時長最接近的候選為準；都查不到就退回純文字歌詞（僅 LRCLIB 提供），再查不到顯示「沒有歌詞」。歌名太長時會單行跑馬燈捲動；間奏超過 5 秒時目前行改顯示「間奏 N 秒」倒數，下一行預覽保留。
 - **中日文顯示**：用 M5GFX 內建 efont 字體，含假名的文字自動切日文字體，其餘用中文字體。
 - **BLE 模式**：裝置變成 BLE HID 媒體遙控器（名稱 `Aiixi-clip`），配對手機後可送播放／暫停、下一首、上一首、音量＋／－，完全不用 WiFi、不用 media_control，見下「BLE 模式」。
@@ -77,7 +77,7 @@ pio run -t upload
 
 ## media_control 需求
 
-音樂模式需要手機（或任何裝置）上跑著 media_control 服務，且與 M5Stick 在同一個區網。韌體讀 `GET {位址}/api/state?artwork=0`（要求省略 base64 封面，舊版 media_control 會忽略這個參數、照樣回完整內容，韌體串流解析吃得下），取正在播放的 session（沒有就取第一個），用它的 `title`、`artist`、`album`、`durationMs`、`positionMs`、`isPlaying` 欄位。連不到或沒有播放時螢幕會顯示狀態文字。
+音樂模式需要手機（或任何裝置）上跑著 media_control 服務，且與 M5Stick 在同一個區網。韌體主要以 SSE 連 `GET {位址}/api/events?artwork=0`：media_control 在播放狀態變化時推送快照（另有心跳），韌體即時更新歌名／歌詞／進度，控制指令後也會立刻收到推送。這需要支援輕量 SSE（`artwork=0` 省略 base64 封面）的 media_control 版本；舊版若忽略參數、事件帶整張封面（>8KB），韌體會自動停用 SSE、整段開機改用輪詢 `GET {位址}/api/state?artwork=0`（串流解析吃得下完整內容）。SSE 斷線時以 1→2→5→10 秒退避重連，斷線超過 3 秒期間自動以輪詢維持顯示（播放中 1 秒、暫停／無歌曲 5 秒），SSE 恢復後停止輪詢。快照取正在播放的 session（沒有就取第一個），用它的 `title`、`artist`、`album`、`durationMs`、`positionMs`、`isPlaying` 欄位。熄屏時保持 SSE 連線（變化才推送、成本低），喚醒才重繪。連不到或沒有播放時螢幕會顯示狀態文字。
 
 ## 已知限制
 

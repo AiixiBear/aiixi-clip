@@ -694,6 +694,20 @@ static uint32_t controlMenuAt = 0;  // last button press in the menu
 static int lastMenuSecond = -1;     // header time currently on screen
 static int lastMenuCountdown = -2;
 static uint32_t lyricsRetryAt = 0;
+// SSE transport state (media_control /api/events?artwork=0). Polling
+// is only a fallback while SSE is down; see sseService()/musicLoop().
+static WiFiClient sseClient;
+static bool sseConnected = false;    // TCP up (headers may be pending)
+static bool sseEstablished = false;  // 200 + headers done, streaming
+static bool sseDisabled = false;     // oversized events: poll all boot
+static bool sseRefreshPending = false;
+static bool sseFallbackLogged = false;
+static bool lastSnapshotViaSse = false;
+static String sseBaseUrl;            // effectiveMediaUrl() at connect
+static uint32_t sseDownSince = 0;
+static uint32_t sseNextAttemptAt = 0;
+static uint32_t sseLastByteAt = 0;
+static int sseBackoffIdx = 0;
 
 static String urlEncode(const String& s) {
   String out;
@@ -1272,49 +1286,15 @@ static void fetchLyrics() {
   kugouLyrics(clean, artist);
 }
 
-// Poll media_control /api/state and update the track state.
-// The body is streamed through HttpBodyStream: a filter keeps the
-// huge base64 artwork field out of the JSON document, and nothing
-// holds the whole body at once.
-static void pollMusic() {
-  lastPollAt = millis();
-  uint32_t pollStart = millis();
-  auto fail = [](const String& why) {
-    track.reachable = false;
-    track.lastError = why;
-    pollFailStreak++;
-    Serial.printf("media_control poll failed (%d): %s\n", pollFailStreak,
-                  why.c_str());
-  };
-  if (WiFi.status() != WL_CONNECTED) {
-    fail("WiFi 未連線");
-    return;
-  }
-  HTTPClient http;
-  http.setTimeout(8000);
-  http.setReuse(false);
-  static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
-  http.collectHeaders(kHeaders, 2);
-  // artwork=0 asks media_control to omit the base64 cover (the bulk
-  // of the response; this firmware no longer displays it). Older
-  // media_control builds ignore the query and return the full body,
-  // which the streaming filter below still handles.
-  if (!http.begin(effectiveMediaUrl() + "/api/state?artwork=0")) {
-    fail("URL 無效");
-    return;
-  }
-  http.addHeader("Connection", "close");
-  if (cfg.mediaKey.length()) {
-    http.addHeader("Authorization", "Bearer " + cfg.mediaKey);
-  }
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    http.end();
-    fail(code > 0 ? "HTTP " + String(code)
-                  : "連線失敗 (" + String(code) + ")");
-    return;
-  }
-  JsonDocument filter(&psramAllocator);
+static void failSnapshot(const String& why) {
+  track.reachable = false;
+  track.lastError = why;
+  pollFailStreak++;
+  Serial.printf("media_control poll failed (%d): %s\n", pollFailStreak,
+                why.c_str());
+}
+
+static void snapshotFilter(JsonDocument& filter) {
   filter["timestampMs"] = true;
   JsonObject fSession = filter["sessions"][0].to<JsonObject>();
   fSession["title"] = true;
@@ -1323,29 +1303,23 @@ static void pollMusic() {
   fSession["durationMs"] = true;
   fSession["positionMs"] = true;
   fSession["isPlaying"] = true;
-  bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
-  HttpBodyStream body(http.getStreamPtr(), chunked, http.getSize());
-  JsonDocument doc(&psramAllocator);
-  DeserializationError err =
-      deserializeJson(doc, body, DeserializationOption::Filter(filter));
-  size_t bodyBytes = body.totalRead();
-  bool truncated = body.truncated();
-  http.end();
-  if (err != DeserializationError::Ok) {
-    fail(String("JSON 解析失敗: ") + err.c_str() + "（" +
-         String(bodyBytes) + " bytes" + (truncated ? ", truncated" : "") +
-         (chunked ? ", chunked" : "") + "）");
-    return;
-  }
+}
+
+// Apply one media_control snapshot (same JSON shape from /api/state
+// poll and /api/events SSE) to the track state. requestStart is when
+// the snapshot was requested/sent, for clock-offset estimation.
+static void applySnapshot(JsonDocument& doc, uint32_t requestStart,
+                          bool viaSse) {
+  lastSnapshotViaSse = viaSse;
   track.reachable = true;
   pollFailStreak = 0;
   JsonArray sessions = doc["sessions"].as<JsonArray>();
   JsonObject chosen;
-  for (JsonObject s : sessions) {
-    const char* t = s["title"] | "";
+  for (JsonObject sess : sessions) {
+    const char* t = sess["title"] | "";
     if (!t[0]) continue;  // skip placeholder sessions with no title
-    if (s["isPlaying"] | false) { chosen = s; break; }
-    if (chosen.isNull()) chosen = s;
+    if (sess["isPlaying"] | false) { chosen = sess; break; }
+    if (chosen.isNull()) chosen = sess;
   }
   if (chosen.isNull()) {
     track.valid = false;
@@ -1364,16 +1338,71 @@ static void pollMusic() {
   track.timestampMs = doc["timestampMs"] | 0LL;
   if (track.timestampMs > 0) {
     // Anchor progress to the snapshot's own timestamp, not to when
-    // the (slow, artwork-heavy) response finished arriving. The
-    // snapshot was taken somewhere between request start and now;
-    // the midpoint is the best estimate of the clock offset.
-    int64_t midpoint = (int64_t)((pollStart + track.polledAt) / 2);
+    // the response finished arriving. The snapshot was taken
+    // somewhere between request start and now; the midpoint is the
+    // best estimate of the clock offset. For SSE pushes requestStart
+    // is the receipt time (push delay is small).
+    int64_t midpoint = (int64_t)((requestStart + track.polledAt) / 2);
     serverOffsetMs = track.timestampMs - midpoint;
     serverOffsetValid = true;
   }
+}
+
+// Poll media_control /api/state and update the track state. Fallback
+// transport while SSE is unavailable. The body is streamed through
+// HttpBodyStream: a filter keeps the huge base64 artwork field out
+// of the JSON document, and nothing holds the whole body at once.
+static void pollMusic() {
+  lastPollAt = millis();
+  uint32_t pollStart = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    failSnapshot("WiFi 未連線");
+    return;
+  }
+  HTTPClient http;
+  http.setTimeout(8000);
+  http.setReuse(false);
+  static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
+  http.collectHeaders(kHeaders, 2);
+  // artwork=0 asks media_control to omit the base64 cover (the bulk
+  // of the response; this firmware no longer displays it). Older
+  // media_control builds ignore the query and return the full body,
+  // which the streaming filter below still handles.
+  if (!http.begin(effectiveMediaUrl() + "/api/state?artwork=0")) {
+    failSnapshot("URL 無效");
+    return;
+  }
+  http.addHeader("Connection", "close");
+  if (cfg.mediaKey.length()) {
+    http.addHeader("Authorization", "Bearer " + cfg.mediaKey);
+  }
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    failSnapshot(code > 0 ? "HTTP " + String(code)
+                          : "連線失敗 (" + String(code) + ")");
+    return;
+  }
+  JsonDocument filter(&psramAllocator);
+  snapshotFilter(filter);
+  bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
+  HttpBodyStream body(http.getStreamPtr(), chunked, http.getSize());
+  JsonDocument doc(&psramAllocator);
+  DeserializationError err =
+      deserializeJson(doc, body, DeserializationOption::Filter(filter));
+  size_t bodyBytes = body.totalRead();
+  bool truncated = body.truncated();
+  http.end();
+  if (err != DeserializationError::Ok) {
+    failSnapshot(String("JSON 解析失敗: ") + err.c_str() + "（" +
+                 String(bodyBytes) + " bytes" +
+                 (truncated ? ", truncated" : "") +
+                 (chunked ? ", chunked" : "") + "）");
+    return;
+  }
+  applySnapshot(doc, pollStart, false);
   Serial.printf("poll ok: %u ms, %u bytes\n",
-                (unsigned)(track.polledAt - pollStart),
-                (unsigned)bodyBytes);
+                (unsigned)(millis() - pollStart), (unsigned)bodyBytes);
 }
 
 static int64_t interpolatedPosition() {
@@ -1736,23 +1765,334 @@ static void executeControlMenu() {
   lastPollAt = 0;
 }
 
+// ---------------------------------------------------------------- SSE
+// Primary music-state transport: GET /api/events?artwork=0, server
+// pushes a snapshot on state change plus heartbeat comments. Poll
+// takes over while SSE is down (see musicLoop). Screen-off keeps
+// the SSE connection (change-only push is cheap; no redraws until
+// wake). Menu-open also keeps receiving; state updates underneath
+// and the screen redraws on close.
+
+enum SsePhase { SSE_HEADERS, SSE_CHUNK_SIZE, SSE_CHUNK_DATA,
+                SSE_CHUNK_CRLF, SSE_RAW };
+static SsePhase ssePhase = SSE_HEADERS;
+static bool sseChunked = false;
+static bool sseStatusOk = false;
+static int32_t sseChunkLeft = 0;
+static int sseCrlfLeft = 0;
+static String sseLine;   // current transport/SSE line being built
+static String sseData;   // accumulated data: payload of one event
+static const size_t SSE_MAX_EVENT = 8192;
+
+static void sseDisconnect(const char* why, bool scheduleRetry) {
+  if (sseConnected) Serial.printf("sse: disconnected (%s)\n", why);
+  sseClient.stop();
+  bool wasUp = sseEstablished;
+  sseConnected = false;
+  sseEstablished = false;
+  sseLine = "";
+  sseData = "";
+  if (!scheduleRetry) {
+    sseDownSince = 0;
+    sseNextAttemptAt = 0;
+    sseBackoffIdx = 0;
+    sseFallbackLogged = false;
+    return;
+  }
+  if (wasUp || sseDownSince == 0) sseDownSince = millis();
+  static const uint32_t kBackoff[] = {1000, 2000, 5000, 10000};
+  uint32_t wait = kBackoff[sseBackoffIdx < 3 ? sseBackoffIdx : 3];
+  if (sseBackoffIdx < 3) sseBackoffIdx++;
+  sseNextAttemptAt = millis() + wait;
+  Serial.printf("sse: retry in %u ms\n", (unsigned)wait);
+}
+
+static bool sseUp() { return sseConnected && sseEstablished; }
+
+// One complete SSE event: parse and apply the snapshot.
+static void sseDispatchEvent() {
+  if (sseData.isEmpty()) return;
+  Serial.printf("sse: event %u bytes\n", (unsigned)sseData.length());
+  JsonDocument filter(&psramAllocator);
+  snapshotFilter(filter);
+  JsonDocument doc(&psramAllocator);
+  DeserializationError err = deserializeJson(
+      doc, sseData, DeserializationOption::Filter(filter));
+  sseData = "";
+  if (err != DeserializationError::Ok) {
+    Serial.printf("sse: JSON %s, reconnecting\n", err.c_str());
+    sseDisconnect("bad json", true);
+    return;
+  }
+  applySnapshot(doc, millis(), true);
+  sseRefreshPending = true;
+}
+
+// Feed one decoded body byte into the SSE line parser. Returns false
+// when the connection was torn down (oversized event) mid-feed.
+static bool sseFeedBodyByte(uint8_t c) {
+  if (c != '\n') {
+    if (c != '\r') sseLine += (char)c;
+    if (sseLine.length() > SSE_MAX_EVENT ||
+        sseData.length() + sseLine.length() > SSE_MAX_EVENT) {
+      // Old media_control ignoring artwork=0: events carry the
+      // base64 cover. Give up on SSE for this boot; poll instead
+      // (its streaming filter handles the big body).
+      Serial.println("sse: oversized event (>8KB), disabling SSE, "
+                     "poll fallback for this boot");
+      sseDisabled = true;
+      sseDisconnect("oversized event", false);
+      return false;
+    }
+    return true;
+  }
+  String line = sseLine;
+  sseLine = "";
+  if (line.isEmpty()) {
+    sseDispatchEvent();
+  } else if (line[0] == ':') {
+    // Heartbeat comment; last-byte time already updated by caller.
+  } else if (line.startsWith("data:")) {
+    String payload = line.substring(5);
+    if (payload.startsWith(" ")) payload.remove(0, 1);
+    if (sseData.length()) sseData += '\n';
+    sseData += payload;
+  }
+  // event:/id:/retry: fields are ignored.
+  return sseConnected;
+}
+
+// Feed raw transport bytes: headers, then chunked or raw body.
+static void sseFeed(const uint8_t* buf, size_t len) {
+  for (size_t i = 0; i < len && sseConnected; i++) {
+    uint8_t c = buf[i];
+    switch (ssePhase) {
+      case SSE_HEADERS:
+        if (c == '\n') {
+          String line = sseLine;
+          sseLine = "";
+          if (line.isEmpty()) {
+            if (!sseStatusOk) {
+              sseDisconnect("non-200 response", true);
+              return;
+            }
+            sseEstablished = true;
+            sseDownSince = 0;
+            sseBackoffIdx = 0;
+            sseFallbackLogged = false;
+            ssePhase = sseChunked ? SSE_CHUNK_SIZE : SSE_RAW;
+            Serial.printf("sse: connected (%s)\n",
+                          sseChunked ? "chunked" : "raw");
+          } else if (line.startsWith("HTTP/")) {
+            sseStatusOk = line.indexOf(" 200") >= 0;
+          } else {
+            String lower = line;
+            lower.toLowerCase();
+            if (lower.startsWith("transfer-encoding:") &&
+                lower.indexOf("chunked") >= 0)
+              sseChunked = true;
+          }
+        } else if (c != '\r') {
+          sseLine += (char)c;
+          if (sseLine.length() > 512) {
+            sseDisconnect("header too long", true);
+            return;
+          }
+        }
+        break;
+      case SSE_CHUNK_SIZE:
+        if (c == '\n') {
+          long size = strtol(sseLine.c_str(), nullptr, 16);
+          sseLine = "";
+          if (size <= 0) {  // terminal chunk: stream ended
+            sseDisconnect("stream ended", true);
+            return;
+          }
+          sseChunkLeft = (int32_t)size;
+          ssePhase = SSE_CHUNK_DATA;
+        } else if (c != '\r') {
+          sseLine += (char)c;
+          if (sseLine.length() > 32) {
+            sseDisconnect("bad chunk size", true);
+            return;
+          }
+        }
+        break;
+      case SSE_CHUNK_DATA:
+        if (!sseFeedBodyByte(c)) return;
+        if (--sseChunkLeft <= 0) {
+          ssePhase = SSE_CHUNK_CRLF;
+          sseCrlfLeft = 2;
+        }
+        break;
+      case SSE_CHUNK_CRLF:
+        if (--sseCrlfLeft <= 0) ssePhase = SSE_CHUNK_SIZE;
+        break;
+      case SSE_RAW:
+        if (!sseFeedBodyByte(c)) return;
+        break;
+    }
+  }
+}
+
+static void sseConnect() {
+  String base = effectiveMediaUrl();
+  // Parse http://host[:port][/prefix]
+  int scheme = base.indexOf("://");
+  String rest = scheme >= 0 ? base.substring(scheme + 3) : base;
+  int slash = rest.indexOf('/');
+  String hostPort = slash >= 0 ? rest.substring(0, slash) : rest;
+  String prefix = slash >= 0 ? rest.substring(slash) : "";
+  String host = hostPort;
+  int port = 80;
+  int colon = hostPort.indexOf(':');
+  if (colon >= 0) {
+    host = hostPort.substring(0, colon);
+    port = hostPort.substring(colon + 1).toInt();
+    if (port <= 0) port = 80;
+  }
+  Serial.printf("sse: connecting %s:%d%s/api/events?artwork=0\n",
+                host.c_str(), port, prefix.c_str());
+  sseClient.stop();
+  if (sseDownSince == 0) sseDownSince = millis();  // until established
+  if (!sseClient.connect(host.c_str(), (uint16_t)port, 2000)) {
+    Serial.println("sse: connect failed");
+    if (sseDownSince == 0) sseDownSince = millis();
+    sseDisconnect("connect failed", true);
+    return;
+  }
+  String req = "GET " + prefix + "/api/events?artwork=0 HTTP/1.1\r\n" +
+               "Host: " + hostPort + "\r\n" +
+               "Accept: text/event-stream\r\n" +
+               "Cache-Control: no-cache\r\n";
+  if (cfg.mediaKey.length())
+    req += "Authorization: Bearer " + cfg.mediaKey + "\r\n";
+  req += "Connection: keep-alive\r\n\r\n";
+  sseClient.print(req);
+  sseBaseUrl = base;
+  sseConnected = true;
+  sseEstablished = false;
+  sseStatusOk = false;
+  sseChunked = false;
+  ssePhase = SSE_HEADERS;
+  sseLine = "";
+  sseData = "";
+  sseLastByteAt = millis();
+}
+
+// Pump the SSE connection: reconnect with backoff, read available
+// bytes without blocking the loop.
+static void sseService() {
+  if (sseDisabled) return;
+  if (apMode || WiFi.status() != WL_CONNECTED) {
+    if (sseConnected) sseDisconnect("wifi down", false);
+    return;
+  }
+  if (sseConnected && effectiveMediaUrl() != sseBaseUrl)
+    sseDisconnect("media url changed", false);
+  if (!sseConnected) {
+    if ((int32_t)(millis() - sseNextAttemptAt) < 0) return;
+    sseConnect();
+    return;
+  }
+  uint8_t buf[512];
+  size_t budget = 4096;
+  while (sseConnected && budget > 0) {
+    int avail = sseClient.available();
+    if (avail <= 0) break;
+    size_t want = avail < (int)sizeof(buf) ? (size_t)avail : sizeof(buf);
+    if (want > budget) want = budget;
+    int got = sseClient.read(buf, want);
+    if (got <= 0) break;
+    budget -= got;
+    sseLastByteAt = millis();
+    sseFeed(buf, (size_t)got);
+  }
+  if (!sseConnected) return;
+  if (!sseClient.connected() && sseClient.available() <= 0) {
+    sseDisconnect("closed by server", true);
+  } else if (millis() - sseLastByteAt > 60000) {
+    sseDisconnect("heartbeat timeout", true);
+  }
+}
+
+// Repaint music screen from current track state after a poll/SSE
+// update. Returns true when a status (error/idle) screen is shown.
+static bool refreshMusicScreen(bool wasDirty) {
+  if (!track.reachable) {
+    // Anti-flash: a transient failure keeps the last good track on
+    // screen (progress/lyrics keep interpolating). Only sustained
+    // failure, or having nothing to show, switches to error screen.
+    bool haveTrack = track.valid && drawnTrackKey.length() &&
+                     drawnTrackKey[0] != '!';
+    if (!haveTrack || pollFailStreak >= 3) {
+      String errKey = "!unreachable" + track.lastError;
+      if (wasDirty || drawnTrackKey != errKey) {
+        drawnTrackKey = errKey;
+        drawStatus("連不到 media_control",
+                   effectiveMediaUrl() + "\n" + track.lastError +
+                       "\n裝置 IP " + WiFi.localIP().toString() + "（" +
+                       WiFi.SSID() + "）");
+      }
+      return true;
+    }
+    return false;
+  }
+  if (!track.valid) {
+    // Nothing playing. Poll requires two in a row before leaving a
+    // track screen (sessions flicker); an SSE idle event is an
+    // authoritative change, so one is enough.
+    bool haveTrack = drawnTrackKey.length() && drawnTrackKey[0] != '!';
+    if (!haveTrack || idleStreak >= 2 || lastSnapshotViaSse) {
+      if (wasDirty || drawnTrackKey != "!idle") {
+        drawnTrackKey = "!idle";
+        drawStatus("現在沒有播放", "在手機上放首歌吧");
+      }
+      return true;
+    }
+    return false;
+  }
+  String key = trackKeyOf(track);
+  if (key != drawnTrackKey) {
+    drawnTrackKey = key;
+    if (musicDisplayMode != 1) drawMusicStatic();
+    drawProgress();
+    if (key != lyricsKey) {
+      lyricsAttempts = 0;
+      fetchLyrics();
+    }
+    drawLyrics();
+  }
+  return false;
+}
+
 static void musicLoop() {
   if (uploadActive) return;  // keep the loop free for the upload
   if (screenOff) {
-    // Slow poll only; no redraws or lyric fetches until wake.
-    if (millis() - lastPollAt >= 5000 &&
+    // Keep SSE connected (change-only push is cheap); no redraws or
+    // lyric fetches until wake. Slow poll only while SSE is down.
+    sseService();
+    if (sseRefreshPending) {
+      sseRefreshPending = false;
+      musicDirty = true;  // repaint on wake
+    }
+    if (!sseUp() && millis() - lastPollAt >= 5000 &&
         WiFi.status() == WL_CONNECTED && !apMode) {
       pollMusic();
     }
     return;
   }
   if (controlMenuOpen) {
+    // Keep receiving SSE under the menu; state updates, screen
+    // redraws on close. Header clock ticks from local interpolation.
+    sseService();
+    if (sseRefreshPending) {
+      sseRefreshPending = false;
+      musicDirty = true;
+    }
     if (millis() - controlMenuAt >= 5000) {
       closeControlMenu();
     } else if (track.valid) {
-      // Header clock ticks from local interpolation; poll stays
-      // paused so nothing redraws under the menu. This does not
-      // reset the 5s auto-close (controlMenuAt untouched).
       int64_t pos = interpolatedPosition();
       int idx = -1;
       for (int i = 0; i < (int)lyrics.size(); i++) {
@@ -1764,9 +2104,10 @@ static void musicLoop() {
         drawControlMenuHeader();
       }
     }
-    return;  // menu overlay owns the screen; poll resumes after close
+    return;  // menu overlay owns the screen
   }
   if (apMode || WiFi.status() != WL_CONNECTED) {
+    sseService();  // tears the connection down
     if (musicDirty) {
       musicDirty = false;
       drawStatus("音樂模式需要 WiFi",
@@ -1775,53 +2116,37 @@ static void musicLoop() {
     }
     return;
   }
-  if (musicDirty || millis() - lastPollAt >= MUSIC_POLL_MS) {
-    bool wasDirty = musicDirty;
-    musicDirty = false;
-    pollMusic();
-    if (!track.reachable) {
-      // Anti-flash: a transient failure keeps the last good track on
-      // screen (progress/lyrics keep interpolating below). Only
-      // sustained failure, or having nothing to show, switches to
-      // the error screen.
-      bool haveTrack = track.valid && drawnTrackKey.length() &&
-                       drawnTrackKey[0] != '!';
-      if (!haveTrack || pollFailStreak >= 3) {
-        String errKey = "!unreachable" + track.lastError;
-        if (wasDirty || drawnTrackKey != errKey) {
-          drawnTrackKey = errKey;
-          drawStatus("連不到 media_control",
-                     effectiveMediaUrl() + "\n" + track.lastError + "\n裝置 IP " +
-                         WiFi.localIP().toString() + "（" + WiFi.SSID() + "）");
-        }
-        return;
-      }
-    } else if (!track.valid) {
-      // Successful poll but nothing playing. Require two in a row
-      // before leaving a track screen, in case sessions flicker.
-      bool haveTrack = drawnTrackKey.length() && drawnTrackKey[0] != '!';
-      if (!haveTrack || idleStreak >= 2) {
-        if (wasDirty || drawnTrackKey != "!idle") {
-          drawnTrackKey = "!idle";
-          drawStatus("現在沒有播放", "在手機上放首歌吧");
-        }
-        return;
-      }
-    } else {
-      String key = trackKeyOf(track);
-      if (key != drawnTrackKey) {
-        drawnTrackKey = key;
-        if (musicDisplayMode != 1) drawMusicStatic();
-        drawProgress();
-        if (key != lyricsKey) {
-          lyricsAttempts = 0;
-          fetchLyrics();
-        }
-        drawLyrics();
-      }
-    }
+  bool wasDirty = musicDirty;
+  musicDirty = false;
+  sseService();
+  bool needRefresh = wasDirty;
+  if (sseRefreshPending) {
+    sseRefreshPending = false;
+    needRefresh = true;
   }
+  // Poll fallback: SSE disabled, or down for over 3s. Adaptive
+  // interval - 1s while playing/unreachable, 5s paused/idle. A
+  // dirty flag (boot, wake, control action) polls immediately when
+  // SSE is not up so first paint / feedback stays fast.
+  bool fallback = sseDisabled ||
+                  (!sseUp() && sseDownSince != 0 &&
+                   millis() - sseDownSince >= 3000);
+  uint32_t pollInterval =
+      (!track.reachable || (track.valid && track.isPlaying))
+          ? MUSIC_POLL_MS
+          : 5000;
+  if ((wasDirty && !sseUp()) ||
+      (fallback && millis() - lastPollAt >= pollInterval)) {
+    if (fallback && !sseFallbackLogged) {
+      sseFallbackLogged = true;
+      Serial.println("sse: poll fallback engaged");
+    }
+    pollMusic();
+    needRefresh = true;
+  }
+  if (needRefresh && refreshMusicScreen(wasDirty)) return;
   if (!track.valid) return;
+  if (drawnTrackKey.length() && drawnTrackKey[0] == '!') return;
   // Retry lyrics a few times if the first fetch came back empty
   // (transient network failure should not mean no lyrics all song).
   if (lyrics.empty() && plainLyrics.length() == 0 &&
@@ -3441,6 +3766,7 @@ void loop() {
     bleDirty = true;
     drawnTrackKey = "";
     if (cfg.mode != 2) bleStop();  // BLE stack only lives in BLE mode
+    if (cfg.mode != 1) sseDisconnect("mode switch", false);
   } else if (M5.BtnB.wasClicked()) {
     if (cfg.mode == 0) mediaNext();
     else if (cfg.mode == 1) openControlMenu();
