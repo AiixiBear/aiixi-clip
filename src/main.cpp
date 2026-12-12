@@ -6,6 +6,8 @@
 //                 then Kugou as fallbacks).
 // Mode 3 (BLE):   offline BLE HID media remote (play/pause/next/
 //                 previous/volume), no WiFi needed.
+// Mode 4 (clock): large HH:MM:SS + date from the BM8563 RTC,
+//                 NTP-corrected when WiFi is up.
 // BtnA short press cycles the mode (persisted in NVS);
 // BtnA long press opens the WiFi profile menu.
 // BtnB short press advances to the next media file (media mode)
@@ -63,7 +65,7 @@ struct Config {
   uint8_t brightness = 180;
   uint16_t screenTimeoutSec = 0;  // 0 = never (default)
   uint8_t rotation = 1;  // 1 = normal landscape, 3 = flipped 180
-  uint8_t mode = 0;  // 0 = media, 1 = music, 2 = BLE remote
+  uint8_t mode = 0;  // 0 = media, 1 = music, 2 = BLE remote, 3 = clock
 };
 
 static Config cfg;
@@ -118,7 +120,7 @@ static void loadConfig() {
   cfg.rotation = prefs.getUChar("rotation", cfg.rotation);
   if (cfg.rotation != 1 && cfg.rotation != 3) cfg.rotation = 1;
   cfg.mode = prefs.getUChar("mode", 0);
-  if (cfg.mode > 2) cfg.mode = 0;
+  if (cfg.mode > 3) cfg.mode = 0;
   prefs.end();
   while (cfg.mediaUrl.endsWith("/")) cfg.mediaUrl.remove(cfg.mediaUrl.length() - 1);
   if (migrated) {
@@ -1746,8 +1748,48 @@ static String connectionLabel() {
          (ssid.length() ? " · " + ssid : "");
 }
 
-// Second header line: 歌詞來源 · 連線方式 (left, truncated) and
-// battery (right). Redrawn with the header once a second.
+// Second header line: 歌詞來源 · 連線方式 (left) and battery
+// (right, fixed). When the left text is wider than its region it
+// marquees (pause-scroll-loop, same timing as the title marquee);
+// the header redraws it once a second and menuStatusMarqueeTick()
+// steps it between header ticks. Battery is never scrolled over.
+static String menuStatusText;
+static int menuStatusTextW = 0;
+static int menuStatusRegionW = 0;
+static int menuStatusOffset = -1;
+static uint32_t menuStatusScrollStart = 0;
+static uint32_t menuStatusDrawAt = 0;
+
+static int menuStatusMarqueeOffset() {
+  if (menuStatusTextW <= menuStatusRegionW) return 0;
+  const int maxOff = menuStatusTextW - menuStatusRegionW;
+  const uint32_t kPauseMs = 800;
+  const uint32_t kSpeedPxPerSec = 35;
+  uint32_t scrollMs = (uint32_t)maxOff * 1000 / kSpeedPxPerSec;
+  uint32_t cycle = kPauseMs + scrollMs + kPauseMs;
+  uint32_t t = (millis() - menuStatusScrollStart) % cycle;
+  if (t < kPauseMs) return 0;
+  if (t >= kPauseMs + scrollMs) return maxOff;
+  int offset = (int)((t - kPauseMs) * kSpeedPxPerSec / 1000);
+  return offset > maxOff ? maxOff : offset;
+}
+
+// Redraw only the scrolling left region (battery stays untouched).
+static void drawMenuStatusBand(int offset) {
+  auto& d = M5.Display;
+  const int boxX = menuBoxX(), boxY = menuBoxY();
+  const int regionX = boxX + 6;
+  d.fillRect(boxX + 2, boxY + 15, menuStatusRegionW + 4, 13, 0x2104);
+  d.setClipRect(regionX, boxY + 15, menuStatusRegionW, 13);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextColor(0xBDF7, 0x2104);
+  d.setTextDatum(top_left);
+  d.drawString(menuStatusText, regionX - offset, boxY + 15);
+  d.clearClipRect();
+  menuStatusOffset = offset;
+  menuStatusDrawAt = millis();
+}
+
 static void drawMenuStatusLine(const String& conn) {
   auto& d = M5.Display;
   const int boxX = menuBoxX(), boxY = menuBoxY();
@@ -1760,8 +1802,23 @@ static void drawMenuStatusLine(const String& conn) {
   d.drawString(batt, boxX + MENU_BOX_W - 6, boxY + 15);
   d.setTextDatum(top_left);
   String left = "歌詞：" + lyricsSource + " · " + conn;
-  d.drawString(truncateToWidth(left, MENU_BOX_W - 12 - d.textWidth(batt) - 6),
-               boxX + 6, boxY + 15);
+  int regionW = MENU_BOX_W - 12 - d.textWidth(batt) - 6;
+  if (left != menuStatusText || regionW != menuStatusRegionW) {
+    menuStatusText = left;
+    menuStatusTextW = d.textWidth(left);
+    menuStatusRegionW = regionW;
+    menuStatusScrollStart = millis();  // restart pause-scroll-loop
+    menuStatusOffset = -1;
+  }
+  drawMenuStatusBand(menuStatusMarqueeOffset());
+}
+
+// Step the status marquee between the once-a-second header ticks.
+static void menuStatusMarqueeTick() {
+  if (menuStatusTextW <= menuStatusRegionW) return;  // fits: static
+  if (millis() - menuStatusDrawAt < 40) return;
+  int offset = menuStatusMarqueeOffset();
+  if (offset != menuStatusOffset) drawMenuStatusBand(offset);
 }
 
 // Scrollable item window: keeps the selection visible, wraps via
@@ -2330,6 +2387,7 @@ static void musicLoop() {
                interludeCountdown(pos, idx) != lastMenuCountdown;
       }
       if (tick) drawControlMenuHeader();
+      menuStatusMarqueeTick();
     }
     return;  // menu overlay owns the screen
   }
@@ -2635,6 +2693,7 @@ static void bleLoop() {
     } else if (millis() - lastBleMenuHeaderAt >= 1000) {
       drawBleMenuHeader();  // clock / battery tick
     }
+    menuStatusMarqueeTick();
     return;
   }
   if (bleDirty || millis() - bleBatteryAt >= 30000 ||
@@ -2645,6 +2704,161 @@ static void bleLoop() {
     int level = M5.Power.getBatteryLevel();
     if (bleHid && level >= 0) bleHid->setBatteryLevel((uint8_t)level);
   }
+}
+
+
+// ------------------------------------------------------------- clock mode
+// Independent clock page: large HH:MM:SS + date/weekday, battery
+// and connection status. Time comes from the BM8563-seeded system
+// clock, so it works fully offline; WiFi is kept/reconnected in the
+// background (loop() runs wifiReconnectLoop for every mode except
+// BLE) purely so NTP can correct it. No SSE/poll here. BtnB opens
+// the shared settings menu (screen timeout / brightness / close).
+
+static bool clockDirty = true;       // full page redraw pending
+static bool clockMenuOpen = false;
+static int clockMenuSel = 0;
+static int clockMenuScroll = 0;
+static uint32_t clockMenuAt = 0;
+static uint32_t lastClockMenuHeaderAt = 0;
+static int lastClockSecond = -1;     // partial-redraw tracking
+
+// Connection wording without music transport (no SSE/poll here).
+static String clockConnectionLabel() {
+  if (apMode) return "設定 AP";
+  if (WiFi.status() != WL_CONNECTED) return "WiFi 未連線";
+  String ssid = WiFi.SSID();
+  return String("WiFi") + (ssid.length() ? " " + ssid : "");
+}
+
+static void drawClockPage(bool full) {
+  auto& d = M5.Display;
+  if (full) d.fillScreen(TFT_BLACK);
+  bool valid = clockValid();
+  String timeText = "--:--:--";
+  String dateText = "時間未設定";
+  int second = -1;
+  if (valid) {
+    time_t now = time(nullptr);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    second = tmv.tm_sec;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tmv.tm_hour,
+             tmv.tm_min, tmv.tm_sec);
+    timeText = buf;
+    static const char* kWeekday[] = {"週日", "週一", "週二", "週三",
+                                     "週四", "週五", "週六"};
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d ", tmv.tm_year + 1900,
+             tmv.tm_mon + 1, tmv.tm_mday);
+    dateText = String(buf) + kWeekday[tmv.tm_wday];
+  }
+  lastClockSecond = second;
+  // Large time: efontTW_16 scaled x3 (linking efontTW_24 would cost
+  // far more flash than we have); fall back to x2 if it ever
+  // measures wider than the screen.
+  d.fillRect(0, 26, SCREEN_W, 54, TFT_BLACK);
+  d.setFont(&lgfx::fonts::efontTW_16);
+  d.setTextSize(3);
+  if (d.textWidth(timeText) > SCREEN_W - 8) d.setTextSize(2);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.setTextDatum(top_center);
+  d.drawString(timeText, SCREEN_W / 2, 30);
+  d.setTextSize(1);
+  // Date + weekday, then connection / battery (or the set-time hint).
+  d.fillRect(0, 86, SCREEN_W, 44, TFT_BLACK);
+  d.setFont(&lgfx::fonts::efontTW_14);
+  d.setTextColor(0xBDF7, TFT_BLACK);
+  d.drawString(dateText, SCREEN_W / 2, 88);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextColor(0x8410, TFT_BLACK);
+  String status;
+  if (!valid) {
+    status = "連 WiFi 同步或 WebUI 設定";
+  } else {
+    int level = M5.Power.getBatteryLevel();
+    status = clockConnectionLabel() + " · 電量 " +
+             (level >= 0 ? String(level) + "%" : String("--%"));
+    status = truncateToWidth(status, SCREEN_W - 16);
+  }
+  d.drawString(status, SCREEN_W / 2, 112);
+  d.setTextDatum(top_left);
+  drawBattery();
+  clockDirty = false;
+}
+
+// Clock menu header: line 1 title + clock; line 2 shared status
+// line (lyrics source / connection / battery, marquee if wide).
+static void drawClockMenuHeader() {
+  auto& d = M5.Display;
+  const int boxX = menuBoxX(), boxY = menuBoxY();
+  d.fillRect(boxX + 2, boxY + 2, MENU_BOX_W - 4, 13, 0x2104);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextColor(0xBDF7, 0x2104);
+  d.setTextDatum(top_left);
+  d.drawString("時鐘", boxX + 6, boxY + 2);
+  d.setTextDatum(top_right);
+  d.drawString(clockLabel(), boxX + MENU_BOX_W - 6, boxY + 2);
+  d.setTextDatum(top_left);
+  drawMenuStatusLine(clockConnectionLabel());
+  lastClockMenuHeaderAt = millis();
+}
+
+static void drawClockMenu() {
+  String labels[3] = {screenTimeoutLabel(), brightnessLabel(), "關閉"};
+  drawMenuBox();
+  drawClockMenuHeader();
+  drawMenuItems(labels, 3, clockMenuSel, clockMenuScroll);
+}
+
+static void openClockMenu() {
+  clockMenuOpen = true;
+  clockMenuSel = 0;
+  clockMenuScroll = 0;
+  clockMenuAt = millis();
+  drawClockMenu();
+}
+
+static void executeClockMenu() {
+  int sel = clockMenuSel;
+  if (sel == 0 || sel == 1) {  // cycle in place, menu stays open
+    if (sel == 0) cycleScreenTimeout();
+    else cycleBrightness();
+    clockMenuAt = millis();
+    drawClockMenu();
+    return;
+  }
+  clockMenuOpen = false;
+  drawClockPage(true);
+}
+
+static void clockLoop() {
+  if (uploadActive) return;
+  if (screenOff) return;  // page redraws on wake (clockDirty)
+  if (clockMenuOpen) {
+    if (millis() - clockMenuAt >= 5000) {
+      clockMenuOpen = false;
+      drawClockPage(true);
+    } else {
+      if (millis() - lastClockMenuHeaderAt >= 1000)
+        drawClockMenuHeader();
+      menuStatusMarqueeTick();
+    }
+    return;
+  }
+  if (clockDirty) {
+    drawClockPage(true);
+    return;
+  }
+  // Partial redraw once a second (time/date/status bands only).
+  int second = -1;
+  if (clockValid()) {
+    time_t now = time(nullptr);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    second = tmv.tm_sec;
+  }
+  if (second != lastClockSecond) drawClockPage(false);
 }
 
 // ---------------------------------------------------------------- web UI
@@ -3428,7 +3642,10 @@ static void handleRoot() {
           "</style></head><body>";
   html += "<h1>Aiixi-clip 設定</h1>";
   html += "<p>目前模式：" +
-          String(cfg.mode == 1 ? "音樂" : cfg.mode == 2 ? "BLE" : "GIF / 照片") +
+          String(cfg.mode == 1 ? "音樂"
+                 : cfg.mode == 2 ? "BLE"
+                 : cfg.mode == 3 ? "時鐘"
+                                 : "GIF / 照片") +
           "（BtnA 短按切換）</p>";
   html += "<form method=\"POST\" action=\"/save\">";
   html += "<p>WiFi 最多 5 組，依順序嘗試連線，SSID 留空表示不用該組。"
@@ -3866,6 +4083,7 @@ static void closeWifiMenu() {
   mediaDirty = true;
   musicDirty = true;
   bleDirty = true;
+  clockDirty = true;
   drawnTrackKey = "";
 }
 
@@ -3911,6 +4129,7 @@ static void executeWifiMenu() {
                  String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
       mediaDirty = true;
       musicDirty = true;
+      clockDirty = true;
       return;
     }
     if (previous >= 0 && previous != profile) {
@@ -3957,6 +4176,7 @@ void setup() {
   mediaDirty = true;
   musicDirty = true;
   bleDirty = true;
+  clockDirty = true;
   lastActivityAt = millis();
 }
 
@@ -3971,7 +4191,9 @@ static void toggleRotation() {
   wifiMenuOpen = false;
   controlMenuOpen = false;
   bleMenuOpen = false;
+  clockMenuOpen = false;
   bleDirty = true;
+  clockDirty = true;
   closeGif();
   mediaDirty = true;
   musicDirty = true;
@@ -3992,6 +4214,7 @@ static void wakeScreen() {
   mediaDirty = true;
   musicDirty = true;
   bleDirty = true;
+  clockDirty = true;
   drawnTrackKey = "";
   lastActivityAt = millis();
   Serial.println("display: wake");
@@ -4020,6 +4243,7 @@ void loop() {
     screenOff = true;
     controlMenuOpen = false;
     bleMenuOpen = false;
+    clockMenuOpen = false;
     wifiMenuOpen = false;
     M5.Display.sleep();
     Serial.println("display: screen off (timeout)");
@@ -4056,15 +4280,24 @@ void loop() {
     } else if (M5.BtnA.wasClicked()) {
       executeBleMenu();
     }
+  } else if (clockMenuOpen) {
+    if (M5.BtnB.wasClicked()) {
+      clockMenuSel = (clockMenuSel + 1) % 3;
+      clockMenuAt = millis();
+      drawClockMenu();
+    } else if (M5.BtnA.wasClicked()) {
+      executeClockMenu();
+    }
   } else if (M5.BtnA.wasHold()) {
     openWifiMenu();
   } else if (M5.BtnA.wasClicked()) {
-    cfg.mode = (cfg.mode + 1) % 3;  // GIF -> music -> BLE -> GIF
+    cfg.mode = (cfg.mode + 1) % 4;  // GIF -> music -> BLE -> clock -> GIF
     saveMode();
     closeGif();
     mediaDirty = true;
     musicDirty = true;
     bleDirty = true;
+    clockDirty = true;
     drawnTrackKey = "";
     if (cfg.mode != 2) bleStop();  // BLE stack only lives in BLE mode
     if (cfg.mode != 1) sseDisconnect("mode switch", false);
@@ -4084,13 +4317,15 @@ void loop() {
   } else if (M5.BtnB.wasClicked()) {
     if (cfg.mode == 0) mediaNext();
     else if (cfg.mode == 1) openControlMenu();
-    else openBleMenu();
+    else if (cfg.mode == 2) openBleMenu();
+    else openClockMenu();
   }
 
   if (!wifiMenuOpen) {
     if (cfg.mode == 0) mediaLoop();
     else if (cfg.mode == 1) musicLoop();
-    else bleLoop();
+    else if (cfg.mode == 2) bleLoop();
+    else clockLoop();
   }
   delay(1);  // 5ms here added jitter to GIF frame deadlines
 }
