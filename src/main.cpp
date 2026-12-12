@@ -416,7 +416,8 @@ static void closeGif() {
 }
 
 // Minimal JPEG dimension reader (SOF0/SOF1/SOF2 scan) for scale-to-fit.
-static bool jpegSize(const String& path, int& w, int& h) {
+static bool jpegSize(const String& path, int& w, int& h,
+                     bool* progressive = nullptr) {
   File f = LittleFS.open(path, "r");
   if (!f) return false;
   uint8_t buf[4];
@@ -429,6 +430,7 @@ static bool jpegSize(const String& path, int& w, int& h) {
     if (f.read(buf, 2) != 2) break;
     int len = (buf[0] << 8) | buf[1];
     if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+      if (progressive) *progressive = (marker == 0xC2);  // SOF2
       uint8_t sof[5];
       if (f.read(sof, 5) != 5) break;
       h = (sof[1] << 8) | sof[2];
@@ -491,8 +493,9 @@ static void showMediaFile() {
     }
   } else {
     int w = 0, h = 0;
+    bool progressive = false;
     float scale = 1.0f;
-    if (jpegSize(path, w, h)) {
+    if (jpegSize(path, w, h, &progressive)) {
       scale = min((float)SCREEN_W / w, (float)SCREEN_H / h);
     }
     int dw = (int)(w * scale), dh = (int)(h * scale);
@@ -513,7 +516,10 @@ static void showMediaFile() {
       f.close();
     }
     if (!ok) {
-      drawStatus("照片開啟失敗", name + "（只支援 baseline JPEG）");
+      drawStatus("圖片格式不支援",
+                 name + (progressive
+                             ? "（漸進式 JPEG，請用 WebUI 轉換後上傳）"
+                             : "（需 baseline JPEG，請用 WebUI 轉換後上傳）"));
     }
   }
   drawBattery();
@@ -1950,11 +1956,18 @@ function encodeGif(width,height,frames,palette){
 }
 // ---- editor UI ----
 var gifState=null; // {name,width,height,frames,crop:{x,y,w,h}}
+var imgState=null; // {name,width,height,bitmap,crop,progressive,srcType}
+function curState(){return gifState||imgState;}
 var $=function(id){return document.getElementById(id);};
+function fmtSize(n){
+  if(n<1024)return n+' B';
+  if(n<1024*1024)return (n/1024).toFixed(1)+' KB';
+  return (n/1024/1024).toFixed(2)+' MB';
+}
 function uploadBlob(blob,name){
   var bar=$('upbar'),msg=$('upmsg');
   bar.style.display='block';bar.value=0;
-  msg.textContent='上傳中… ('+Math.round(blob.size/1024)+' KB)';
+  msg.textContent='上傳中… ('+fmtSize(blob.size)+')';
   var fd=new FormData();fd.append('file',blob,name);
   var xhr=new XMLHttpRequest();xhr.open('POST','/upload');
   xhr.upload.onprogress=function(ev){if(ev.lengthComputable){
@@ -1971,23 +1984,28 @@ function togglePw(btn){var inp=btn.previousElementSibling;
 $('upform').addEventListener('submit',function(e){
   e.preventDefault();var f=$('upfile');
   if(!f.files.length)return;
+  if(imgState&&imgState.progressive&&
+     !confirm('這是漸進式 JPEG，裝置無法顯示。確定直接上傳原檔？'))return;
+  if(imgState&&imgState.srcType!=='jpeg'&&
+     !confirm('裝置只支援 baseline JPEG，直接上傳原檔無法顯示。確定直接上傳？'))return;
   uploadBlob(f.files[0],f.files[0].name);
 });
 function outHeight(){
-  var w=parseInt($('outw').value,10),c=gifState.crop;
+  var w=parseInt($('outw').value,10),c=curState().crop;
   return Math.max(1,Math.round(w*c.h/c.w));
 }
 function refreshEditorInfo(){
-  if(!gifState)return;
-  var c=gifState.crop;
-  $('cropinfo').textContent='原圖 '+gifState.width+'×'+gifState.height+'，'+
-    gifState.frames.length+' 幀；裁切 '+Math.round(c.w)+'×'+Math.round(c.h)+
+  var st=curState();if(!st)return;
+  var c=st.crop;
+  $('cropinfo').textContent='原圖 '+st.width+'×'+st.height+
+    (gifState?'，'+gifState.frames.length+' 幀':'')+
+    '；裁切 '+Math.round(c.w)+'×'+Math.round(c.h)+
     ' → 輸出 '+$('outw').value+'×'+outHeight();
   var box=$('cropbox');
-  box.style.left=(c.x/gifState.width*100)+'%';
-  box.style.top=(c.y/gifState.height*100)+'%';
-  box.style.width=(c.w/gifState.width*100)+'%';
-  box.style.height=(c.h/gifState.height*100)+'%';
+  box.style.left=(c.x/st.width*100)+'%';
+  box.style.top=(c.y/st.height*100)+'%';
+  box.style.width=(c.w/st.width*100)+'%';
+  box.style.height=(c.h/st.height*100)+'%';
 }
 // ---- shared encode/preview pipeline ----
 // fps cap: merge frames until accumulated delay reaches interval
@@ -2037,6 +2055,64 @@ function paletteFromScaled(scaled,outW,outH,maxColors){
   });
   return buildPalette(samples,maxColors);
 }
+// ---- estimated output size ----
+// GIF: quantize+LZW the scaled frames (same pipeline as encode) and
+// sum exact byte counts, chunked so UI stays alive. Very large GIFs
+// sample up to 16 frames and extrapolate (labeled as estimate).
+function estimateGifSize(scaled,palette,map,outW,outH,dither,gen){
+  var palSize=2;while(palSize<palette.length)palSize*=2;
+  var bits=Math.max(1,Math.round(Math.log2(palSize)));
+  var minCode=Math.max(2,bits);
+  var header=6+7+3*palSize+19+1; // header+LSD+GCT+loop ext+trailer
+  var totalPx=scaled.length*outW*outH;
+  var exact=totalPx<=6000000;
+  var picks=[];
+  if(exact){for(var i=0;i<scaled.length;i++)picks.push(i);}
+  else{
+    var n=Math.min(16,scaled.length);
+    for(var k=0;k<n;k++)picks.push(Math.floor(k*scaled.length/n));
+  }
+  $('estsize').textContent='預估輸出大小：計算中…';
+  var sum=0,j=0;
+  function step(){
+    if(gen!==pvGen)return;
+    var end=Math.min(picks.length,j+2);
+    for(;j<end;j++){
+      var idx=quantizeIndices(scaled[picks[j]].data,outW,outH,palette,map,dither);
+      var dataLen=lzwEncode(minCode,idx).length;
+      // GCE(8)+image descriptor(10)+minCode(1)+sub-blocks+terminator
+      sum+=8+10+1+dataLen+Math.ceil(dataLen/255)+1;
+    }
+    if(j<picks.length){setTimeout(step,0);return;}
+    var total=exact?header+sum
+      :Math.round(header+sum/picks.length*scaled.length);
+    $('estsize').textContent='預估輸出大小：'+(exact?'':'約 ')+
+      fmtSize(total)+(exact?'':'（抽樣估算）');
+  }
+  step();
+}
+// JPEG: actually encode cropped canvas (cheap) for exact size.
+var jpgEstGen=0,jpgEstTimer=null;
+function estimateJpegSize(){
+  if(!imgState)return;
+  var gen=++jpgEstGen;
+  if(jpgEstTimer)clearTimeout(jpgEstTimer);
+  $('estsize').textContent='預估輸出大小：計算中…';
+  jpgEstTimer=setTimeout(function(){
+    if(gen!==jpgEstGen||!imgState)return;
+    var outW=parseInt($('outw').value,10),outH=outHeight(),c=imgState.crop;
+    var quality=parseInt($('jpgquality').value,10)/100;
+    var cv=document.createElement('canvas');cv.width=outW;cv.height=outH;
+    var ctx=cv.getContext('2d');
+    ctx.fillStyle='#000';ctx.fillRect(0,0,outW,outH);
+    ctx.imageSmoothingQuality='high';
+    ctx.drawImage(imgState.bitmap,c.x,c.y,c.w,c.h,0,0,outW,outH);
+    cv.toBlob(function(blob){
+      if(gen!==jpgEstGen||!blob)return;
+      $('estsize').textContent='預估輸出大小：'+fmtSize(blob.size);
+    },'image/jpeg',quality);
+  },250);
+}
 // ---- realtime preview: same pipeline as encode ----
 // merged (fps cap) -> palette sampled from cropped/scaled output ->
 // quantized frames at preview resolution (backing width follows the
@@ -2045,14 +2121,16 @@ var previewTimer=null,pvGen=0,pvDebounce=null;
 function stopPreview(){
   if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}
   if(pvDebounce){clearTimeout(pvDebounce);pvDebounce=null;}
-  pvGen++;
+  if(jpgEstTimer){clearTimeout(jpgEstTimer);jpgEstTimer=null;}
+  pvGen++;jpgEstGen++;
 }
 function schedulePreviewRebuild(){
+  if(imgState){drawImgPreview();return;}
   if(!gifState)return;
   if(pvDebounce)clearTimeout(pvDebounce);
   pvDebounce=setTimeout(rebuildPreview,250);
 }
-function startPreview(){rebuildPreview();}
+function startPreview(){if(imgState)drawImgPreview();else rebuildPreview();}
 function rebuildPreview(){
   if(!gifState)return;
   var gen=++pvGen;
@@ -2081,6 +2159,7 @@ function rebuildPreview(){
     if(i<merged.length){setTimeout(stepScale,0);return;}
     var palette=paletteFromScaled(scaled,outW,outH,maxColors);
     var map=makeMapper(palette);
+    estimateGifSize(scaled,palette,map,outW,outH,dither,gen);
     // preview backing resolution follows output width (pixelation sim)
     var bw=Math.max(120,Math.min(640,Math.round(outW*W/c.w)));
     var bh=Math.max(1,Math.round(bw*H/W));
@@ -2134,20 +2213,117 @@ function rebuildPreview(){
   stepScale();
 }
 function defaultCrop(){
-  var W=gifState.width,H=gifState.height,ratio=240/135,w,h;
+  var st=curState(),W=st.width,H=st.height,ratio=240/135,w,h;
   if(W/H>ratio){h=H;w=H*ratio;}else{w=W;h=W/ratio;}
-  gifState.crop={x:(W-w)/2,y:(H-h)/2,w:w,h:h};
+  st.crop={x:(W-w)/2,y:(H-h)/2,w:w,h:h};
+}
+// ---- still image editor (JPG/PNG/WebP -> baseline JPEG) ----
+// Canvas.toBlob('image/jpeg') always emits baseline (SOF0), which is
+// what the device decoder (TJpgDec) supports; progressive (SOF2)
+// JPEGs from phones/social apps do not display on device.
+function isProgressiveJpeg(buf){
+  var v=new DataView(buf);
+  if(buf.byteLength<4||v.getUint8(0)!==0xFF||v.getUint8(1)!==0xD8)return false;
+  var o=2;
+  while(o+3<buf.byteLength){
+    if(v.getUint8(o)!==0xFF)return false;
+    var marker=v.getUint8(o+1);
+    while(marker===0xFF&&o+2<buf.byteLength){o++;marker=v.getUint8(o+1);}
+    if(marker===0xDA||marker===0xD9)return false; // SOS/EOI: no SOF found
+    if(marker>=0xD0&&marker<=0xD7||marker===0x01){o+=2;continue;}
+    var len=v.getUint16(o+2);
+    if(marker===0xC2)return true;  // SOF2 = progressive
+    if(marker===0xC0||marker===0xC1)return false; // baseline/extended
+    if(len<2)return false;
+    o+=2+len;
+  }
+  return false;
+}
+function drawImgPreview(){
+  if(!imgState)return;
+  var outW=parseInt($('outw').value,10);
+  var bw=Math.max(120,Math.min(640,Math.round(outW*imgState.width/imgState.crop.w)));
+  var bh=Math.max(1,Math.round(bw*imgState.height/imgState.width));
+  var cv=$('preview'),ctx=cv.getContext('2d');
+  cv.width=bw;cv.height=bh;
+  ctx.fillStyle='#000';ctx.fillRect(0,0,bw,bh);
+  ctx.imageSmoothingQuality='high';
+  ctx.drawImage(imgState.bitmap,0,0,bw,bh);
+  $('pvmsg').textContent='輸出 '+outW+'×'+outHeight()+'，JPEG 品質 '+
+    $('jpgquality').value+'（baseline，裝置可顯示）';
+  estimateJpegSize();
+}
+function loadImageFile(f){
+  $('upmsg').textContent='載入圖片中…';
+  var isJpeg=/\.jpe?g$/i.test(f.name)||f.type==='image/jpeg';
+  f.arrayBuffer().then(function(buf){
+    var progressive=isJpeg&&isProgressiveJpeg(buf);
+    function ready(bmp){
+      imgState={name:f.name,width:bmp.width,height:bmp.height,bitmap:bmp,
+        crop:null,progressive:progressive,
+        srcType:isJpeg?'jpeg':(f.type||'image')};
+      defaultCrop();
+      $('gifopts').style.display='none';
+      $('imgopts').style.display='block';
+      $('cropupload').textContent='裁切轉換後上傳';
+      $('imgnotice').textContent=progressive?
+        '這是漸進式 JPEG，裝置無法顯示，請用「裁切轉換後上傳」。':
+        (isJpeg?'轉換後會重新編碼為 baseline JPEG（裝置可顯示），也可裁切縮小。':
+          '裝置只支援 baseline JPEG，請用「裁切轉換後上傳」轉換。');
+      $('editor').style.display='block';
+      $('upmsg').textContent='';
+      drawImgPreview();refreshEditorInfo();
+    }
+    if(window.createImageBitmap){
+      createImageBitmap(f,{imageOrientation:'from-image'})
+        .then(ready)
+        .catch(function(){createImageBitmap(f).then(ready).catch(fail);});
+    }else{
+      var img=new Image(),url=URL.createObjectURL(f);
+      img.onload=function(){URL.revokeObjectURL(url);ready(img);};
+      img.onerror=fail;img.src=url;
+    }
+    function fail(){ $('upmsg').textContent='圖片載入失敗（仍可直接上傳原檔）'; }
+  }).catch(function(err){
+    $('upmsg').textContent='圖片載入失敗：'+err.message+'（仍可直接上傳原檔）';
+  });
+}
+function processImageAndUpload(){
+  if(!imgState)return;
+  var outW=parseInt($('outw').value,10),outH=outHeight(),c=imgState.crop;
+  var quality=parseInt($('jpgquality').value,10)/100;
+  var cv=document.createElement('canvas');cv.width=outW;cv.height=outH;
+  var ctx=cv.getContext('2d');
+  ctx.fillStyle='#000';ctx.fillRect(0,0,outW,outH); // flatten transparency
+  ctx.imageSmoothingQuality='high';
+  ctx.drawImage(imgState.bitmap,c.x,c.y,c.w,c.h,0,0,outW,outH);
+  var name=imgState.name.replace(/\.[^.]*$/,'')+'.jpg';
+  $('upmsg').textContent='轉換中…';
+  cv.toBlob(function(blob){
+    if(!blob){$('upmsg').textContent='JPEG 轉換失敗';return;}
+    $('upmsg').textContent='轉換完成：'+outW+'×'+outH+'，'+
+      fmtSize(blob.size)+'，開始上傳…';
+    uploadBlob(blob,name);
+  },'image/jpeg',quality);
 }
 $('upfile').addEventListener('change',function(){
-  var f=this.files[0];stopPreview();gifState=null;
+  var f=this.files[0];stopPreview();gifState=null;imgState=null;
   $('editor').style.display='none';
-  if(!f||!/\.gif$/i.test(f.name))return;
+  if(!f)return;
+  if(!/\.gif$/i.test(f.name)){
+    if(/\.(jpe?g|png|webp)$/i.test(f.name)||/^image\//.test(f.type))
+      loadImageFile(f);
+    return;
+  }
   $('upmsg').textContent='解碼 GIF 中…';
   f.arrayBuffer().then(function(buf){
     var g=parseGif(buf);
     var px=g.width*g.height*g.frames.length;
     if(px>120000000)throw new Error('GIF 太大（'+g.width+'×'+g.height+'×'+g.frames.length+' 幀），請改用直接上傳或先縮小');
     gifState={name:f.name,width:g.width,height:g.height,frames:g.frames,crop:null};
+    $('gifopts').style.display='block';
+    $('imgopts').style.display='none';
+    $('cropupload').textContent='裁切壓縮後上傳';
     defaultCrop();
     $('editor').style.display='block';
     $('upmsg').textContent='';
@@ -2156,12 +2332,12 @@ $('upfile').addEventListener('change',function(){
     $('upmsg').textContent='GIF 解碼失敗：'+err.message+'（仍可直接上傳原檔）';
   });
 });
-['outw','colors','fpscap','lockratio','dither'].forEach(function(id){
+['outw','colors','fpscap','lockratio','dither','jpgquality'].forEach(function(id){
   $(id).addEventListener('input',function(){
-    if(id==='lockratio'&&this.checked&&gifState){
-      var c=gifState.crop,ratio=240/135;
+    if(id==='lockratio'&&this.checked&&curState()){
+      var c=curState().crop,ratio=240/135;
       c.h=c.w/ratio;
-      if(c.y+c.h>gifState.height){c.h=gifState.height-c.y;c.w=c.h*ratio;}
+      if(c.y+c.h>curState().height){c.h=curState().height-c.y;c.w=c.h*ratio;}
     }
     refreshEditorInfo();
     if(id!=='lockratio')schedulePreviewRebuild();
@@ -2172,25 +2348,25 @@ $('upfile').addEventListener('change',function(){
   var drag=null;
   function toSrc(ev){
     var r=$('preview').getBoundingClientRect();
-    return {x:(ev.clientX-r.left)/r.width*gifState.width,
-            y:(ev.clientY-r.top)/r.height*gifState.height};
+    return {x:(ev.clientX-r.left)/r.width*curState().width,
+            y:(ev.clientY-r.top)/r.height*curState().height};
   }
   function clampCrop(){
-    var c=gifState.crop,W=gifState.width,H=gifState.height;
+    var c=curState().crop,W=curState().width,H=curState().height;
     c.w=Math.max(16,Math.min(c.w,W));c.h=Math.max(16,Math.min(c.h,H));
     c.x=Math.max(0,Math.min(c.x,W-c.w));c.y=Math.max(0,Math.min(c.y,H-c.h));
   }
   $('cropwrap').addEventListener('pointerdown',function(ev){
-    if(!gifState)return;
-    var handle=ev.target.getAttribute('data-h');
+    if(!curState())return;
+    var handle=ev.target.getAttribute('data-h'),st=curState();
     drag={mode:handle||'move',start:toSrc(ev),
-          crop:{x:gifState.crop.x,y:gifState.crop.y,w:gifState.crop.w,h:gifState.crop.h}};
+          crop:{x:st.crop.x,y:st.crop.y,w:st.crop.w,h:st.crop.h}};
     ev.preventDefault();
   });
   window.addEventListener('pointermove',function(ev){
-    if(!drag||!gifState)return;
+    if(!drag||!curState())return;
     var p=toSrc(ev),dx=p.x-drag.start.x,dy=p.y-drag.start.y;
-    var o=drag.crop,c=gifState.crop,lock=$('lockratio').checked,ratio=240/135;
+    var o=drag.crop,c=curState().crop,lock=$('lockratio').checked,ratio=240/135;
     if(drag.mode==='move'){c.x=o.x+dx;c.y=o.y+dy;}
     else{
       var x1=o.x,y1=o.y,x2=o.x+o.w,y2=o.y+o.h;
@@ -2211,15 +2387,59 @@ $('upfile').addEventListener('change',function(){
   window.addEventListener('pointerup',function(){drag=null;});
 })();
 $('cropfull').addEventListener('click',function(){
-  if(!gifState)return;
-  gifState.crop={x:0,y:0,w:gifState.width,h:gifState.height};
+  var st=curState();if(!st)return;
+  st.crop={x:0,y:0,w:st.width,h:st.height};
   $('lockratio').checked=false;refreshEditorInfo();schedulePreviewRebuild();
 });
 $('crop169').addEventListener('click',function(){
-  if(!gifState)return;
+  if(!curState())return;
   $('lockratio').checked=true;defaultCrop();refreshEditorInfo();schedulePreviewRebuild();
 });
+// ---- rotate source 90 degrees (before crop) ----
+// Rotating the source data itself keeps crop/preview/estimate/encode
+// pipelines unchanged; crop resets to centered 240:135 afterwards.
+function rotateFrameData(data,W,H,dir){ // dir: 1=CW, -1=CCW
+  var out=new Uint8ClampedArray(W*H*4);
+  for(var y=0;y<H;y++)for(var x=0;x<W;x++){
+    var si=(y*W+x)*4,dx,dy;
+    if(dir>0){dx=H-1-y;dy=x;}else{dx=y;dy=W-1-x;}
+    var di=(dy*H+dx)*4;
+    out[di]=data[si];out[di+1]=data[si+1];
+    out[di+2]=data[si+2];out[di+3]=data[si+3];
+  }
+  return out;
+}
+function rotateSource(dir){
+  var st=curState();if(!st)return;
+  stopPreview();
+  if(imgState){
+    var W=imgState.width,H=imgState.height;
+    var cv=document.createElement('canvas');cv.width=H;cv.height=W;
+    var ctx=cv.getContext('2d');
+    if(dir>0){ctx.translate(H,0);ctx.rotate(Math.PI/2);}
+    else{ctx.translate(0,W);ctx.rotate(-Math.PI/2);}
+    ctx.drawImage(imgState.bitmap,0,0,W,H);
+    imgState.bitmap=cv;imgState.width=H;imgState.height=W;
+    defaultCrop();refreshEditorInfo();drawImgPreview();
+    return;
+  }
+  var W2=gifState.width,H2=gifState.height,frames=gifState.frames,i=0;
+  $('upmsg').textContent='旋轉中… 0/'+frames.length+' 幀';
+  function step(){
+    var end=Math.min(frames.length,i+4);
+    for(;i<end;i++)frames[i].data=rotateFrameData(frames[i].data,W2,H2,dir);
+    $('upmsg').textContent='旋轉中… '+i+'/'+frames.length+' 幀';
+    if(i<frames.length){setTimeout(step,0);return;}
+    gifState.width=H2;gifState.height=W2;
+    $('upmsg').textContent='';
+    defaultCrop();refreshEditorInfo();startPreview();
+  }
+  step();
+}
+$('rotleft').addEventListener('click',function(){rotateSource(-1);});
+$('rotright').addEventListener('click',function(){rotateSource(1);});
 function processAndUpload(){
+  if(imgState){processImageAndUpload();return;}
   if(!gifState)return;
   var msg=$('upmsg'),outW=parseInt($('outw').value,10),outH=outHeight();
   var maxColors=parseInt($('colors').value,10);
@@ -2251,7 +2471,7 @@ function processAndUpload(){
     });
     var blob=encodeGif(outW,outH,frames,palette);
     msg.textContent='處理完成：'+outW+'×'+outH+'，'+frames.length+' 幀，'+
-      Math.round(blob.size/1024)+' KB，開始上傳…';
+      fmtSize(blob.size)+'，開始上傳…';
     uploadBlob(blob,gifState.name);
   }
   step();
@@ -2317,10 +2537,10 @@ static void handleRoot() {
   html += "<button type=\"submit\">儲存並重新開機</button></form>";
   html += "<h2>上傳 GIF / 照片</h2>"
           "<form id=\"upform\" method=\"POST\" action=\"/upload\" enctype=\"multipart/form-data\">"
-          "<input type=\"file\" id=\"upfile\" name=\"file\" accept=\".gif,.jpg,.jpeg\">"
+          "<input type=\"file\" id=\"upfile\" name=\"file\" accept=\".gif,.jpg,.jpeg,.png,.webp\">"
           "<button type=\"submit\">直接上傳原檔</button></form>"
           "<div id=\"editor\" style=\"display:none\">"
-          "<p id=\"cropinfo\"></p><p id=\"pvmsg\"></p>"
+          "<p id=\"cropinfo\"></p><p id=\"pvmsg\"></p><p id=\"estsize\"></p>"
           "<div id=\"cropwrap\" style=\"position:relative;line-height:0;touch-action:none\">"
           "<canvas id=\"preview\" style=\"width:100%;background:#000;image-rendering:pixelated\"></canvas>"
           "<div id=\"cropbox\" style=\"position:absolute;border:2px solid #faea4e;box-sizing:border-box;cursor:move\">"
@@ -2331,6 +2551,12 @@ static void handleRoot() {
           "</div></div>"
           "<label>輸出寬度 (120-240)</label>"
           "<input type=\"range\" id=\"outw\" min=\"120\" max=\"240\" step=\"8\" value=\"240\">"
+          "<div id=\"imgopts\" style=\"display:none\">"
+          "<p id=\"imgnotice\"></p>"
+          "<label>JPEG 品質 (50-95)</label>"
+          "<input type=\"range\" id=\"jpgquality\" min=\"50\" max=\"95\" step=\"1\" value=\"85\">"
+          "</div>"
+          "<div id=\"gifopts\">"
           "<label>顏色數</label><select id=\"colors\">"
           "<option value=\"256\">256（畫質最好）</option>"
           "<option value=\"128\" selected>128</option>"
@@ -2339,8 +2565,11 @@ static void handleRoot() {
           "<option value=\"0\">原幀率</option><option value=\"30\">30 fps</option>"
           "<option value=\"20\" selected>20 fps</option><option value=\"15\">15 fps</option>"
           "<option value=\"10\">10 fps</option></select>"
-          "<label><input type=\"checkbox\" id=\"lockratio\" checked style=\"width:auto\"> 鎖定 240:135 比例</label>"
           "<label><input type=\"checkbox\" id=\"dither\" style=\"width:auto\"> 抖動（漸層較平滑，檔案較大）</label>"
+          "</div>"
+          "<label><input type=\"checkbox\" id=\"lockratio\" checked style=\"width:auto\"> 鎖定 240:135 比例</label>"
+          "<button type=\"button\" id=\"rotleft\">左轉 90°</button> "
+          "<button type=\"button\" id=\"rotright\">右轉 90°</button> "
           "<button type=\"button\" id=\"crop169\">置中 240:135 裁切</button> "
           "<button type=\"button\" id=\"cropfull\">全圖（不裁切）</button> "
           "<button type=\"button\" id=\"cropupload\">裁切壓縮後上傳</button>"
@@ -2353,7 +2582,18 @@ static void handleRoot() {
   html += "<h2>媒體檔案</h2><ul>";
   if (mediaFiles.empty()) html += "<li>（沒有檔案）</li>";
   for (auto& name : mediaFiles) {
-    html += "<li>" + htmlEscape(name) +
+    File f = LittleFS.open(String(MEDIA_DIR) + "/" + name, "r");
+    size_t sz = f ? f.size() : 0;
+    if (f) f.close();
+    char szBuf[24];
+    if (sz < 1024) {
+      snprintf(szBuf, sizeof(szBuf), "%u B", (unsigned)sz);
+    } else if (sz < 1024 * 1024) {
+      snprintf(szBuf, sizeof(szBuf), "%.1f KB", sz / 1024.0);
+    } else {
+      snprintf(szBuf, sizeof(szBuf), "%.2f MB", sz / 1024.0 / 1024.0);
+    }
+    html += "<li>" + htmlEscape(name) + " (" + szBuf + ")" +
             " <a href=\"/delete?name=" + urlEncode(name) + "\">刪除</a></li>";
   }
   html += "</ul>";
