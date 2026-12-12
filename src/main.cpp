@@ -2507,6 +2507,7 @@ static const uint8_t BLE_REPORT_MAP[] = {
     0x05, 0x0C,        // Usage Page (Consumer)
     0x09, 0x01,        // Usage (Consumer Control)
     0xA1, 0x01,        // Collection (Application)
+    0x85, 0x01,        //   Report ID (1) - must match inputReport(1)
     0x15, 0x00,        //   Logical Minimum (0)
     0x26, 0xFF, 0x03,  //   Logical Maximum (1023)
     0x19, 0x00,        //   Usage Minimum (0)
@@ -2525,19 +2526,49 @@ static const uint16_t BLE_KEY_VOLUME_UP = 0x00E9;
 static const uint16_t BLE_KEY_VOLUME_DOWN = 0x00EA;
 
 class BleServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer* server) override {
+  void onConnect(NimBLEServer* server, ble_gap_conn_desc* desc) override {
     bleConnected = true;
     bleDirty = true;
-    Serial.println("ble: connected");
+    Serial.printf("ble: connected handle=%u encrypted=%u bonded=%u\n",
+                  desc->conn_handle, desc->sec_state.encrypted,
+                  desc->sec_state.bonded);
+    // Android will not accept HID reports on an unencrypted link.
+    // Do not rely on the phone initiating pairing/encryption,
+    // especially on reconnects with a cached (broken) descriptor.
+    if (!desc->sec_state.encrypted) {
+      int rc = NimBLEDevice::startSecurity(desc->conn_handle);
+      Serial.printf("ble: startSecurity rc=%d\n", rc);
+    }
   }
-  void onDisconnect(NimBLEServer* server) override {
+  void onAuthenticationComplete(ble_gap_conn_desc* desc) override {
+    Serial.printf(
+        "ble: auth complete handle=%u encrypted=%u bonded=%u "
+        "authenticated=%u key_size=%u\n",
+        desc->conn_handle, desc->sec_state.encrypted,
+        desc->sec_state.bonded, desc->sec_state.authenticated,
+        desc->sec_state.key_size);
+    bleDirty = true;
+  }
+  void onDisconnect(NimBLEServer* server, ble_gap_conn_desc* desc) override {
     bleConnected = false;
     bleDirty = true;
-    Serial.println("ble: disconnected, re-advertising");
+    Serial.printf("ble: disconnected handle=%u, re-advertising\n",
+                  desc->conn_handle);
     if (bleActive) NimBLEDevice::startAdvertising();
   }
 };
 static BleServerCallbacks bleCallbacks;
+
+class BleInputCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic* characteristic,
+                   ble_gap_conn_desc* desc, uint16_t subValue) override {
+    Serial.printf("ble: input report subscribe handle=%u value=%u "
+                  "subscribed=%u\n",
+                  desc->conn_handle, subValue,
+                  (unsigned)characteristic->getSubscribedCount());
+  }
+};
+static BleInputCallbacks bleInputCallbacks;
 
 static void bleStart() {
   if (bleActive) return;
@@ -2551,8 +2582,11 @@ static void bleStart() {
   server->setCallbacks(&bleCallbacks, false);
   bleHid = new NimBLEHIDDevice(server);
   bleInput = bleHid->inputReport(1);
+  bleInput->setCallbacks(&bleInputCallbacks);
   bleHid->manufacturer("Aiixi");
-  bleHid->pnp(0x02, 0x05AC, 0x820A, 0x0110);
+  // Generic USB-source PnP identity (Espressif VID), not Apple's:
+  // some Android stacks special-case Apple keyboards.
+  bleHid->pnp(0x02, 0x303A, 0x0001, 0x0110);
   bleHid->hidInfo(0x00, 0x01);
   bleHid->reportMap((uint8_t*)BLE_REPORT_MAP, sizeof(BLE_REPORT_MAP));
   bleHid->startServices();
@@ -2583,10 +2617,18 @@ static void bleStop() {
 
 static bool bleSendKey(uint16_t usage) {
   if (!bleActive || !bleConnected || !bleInput) return false;
+  size_t subscribed = bleInput->getSubscribedCount();
+  Serial.printf("ble: sending key 0x%04X subscribed=%u\n", usage,
+                (unsigned)subscribed);
+  if (subscribed == 0) {
+    Serial.println("ble: phone has not subscribed to input report; "
+                   "forget Aiixi-clip on phone and re-pair");
+    return false;
+  }
   uint8_t report[2] = {(uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8)};
   bleInput->setValue(report, sizeof(report));
   bleInput->notify();
-  delay(20);
+  delay(50);
   report[0] = report[1] = 0;  // key release
   bleInput->setValue(report, sizeof(report));
   bleInput->notify();

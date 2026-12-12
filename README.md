@@ -21,6 +21,8 @@
 BtnA 短按切到 BLE 模式（GIF → 音樂 → BLE → 時鐘循環），螢幕顯示「BLE 模式」與連線狀態（等待配對／已連線）。裝置以 BLE HID consumer control 裝置廣播，名稱 `Aiixi-clip`：
 
 1. 手機藍牙設定裡搜尋並配對 `Aiixi-clip`（第一次配對後 bonding 會記住，之後切回 BLE 模式手機自動重連，不用重新配對）。
+
+> **重要：更新韌體後若 BLE 已連線但媒體鍵沒反應，請先在手機藍牙設定裡「忘記／取消配對」`Aiixi-clip`，再重新配對。** Android 會快取 HID report descriptor，舊版韌體的 descriptor 有誤（缺 Report ID），只重連不會更新快取，必須忘記裝置後重新配對才會讀到修正後的 descriptor。
 2. BtnB 短按叫出控制選單（播放／暫停、下一首、上一首、音量＋、音量－、熄屏時間、亮度、關閉），BtnB 移動選項、BtnA 確認，5 秒沒按自動關閉。未連線時送出會提示「未連線，請先配對」。
 3. 指令是標準媒體鍵，手機上任何播放器（YouTube、Spotify、KKBOX 等）都能控制，不需要 media_control 在跑。
 
