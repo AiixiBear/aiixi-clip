@@ -1,0 +1,2045 @@
+// Aiixi-clip: standalone dual-mode display firmware for M5StickC Plus2.
+//
+// Mode 1 (media): fullscreen GIF/photo playback from LittleFS /media/.
+// Mode 2 (music): now-playing display polled from a media_control
+//                 server, with synced lyrics (LRCLIB, then NetEase,
+//                 then Kugou as fallbacks).
+// BtnA short press toggles the mode (persisted in NVS);
+// BtnA long press opens the WiFi profile menu.
+// BtnB short press advances to the next media file (media mode)
+// or opens the media control menu (music mode).
+// BtnB long press flips the screen 180 degrees (persisted);
+// BtnB held at boot forces the configuration access point.
+//
+// The display is used in landscape orientation: 240x135.
+
+#include <Arduino.h>
+#include <M5Unified.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
+#include <AnimatedGIF.h>
+#include <mbedtls/base64.h>  // Kugou lyric download is base64 LRC
+#include <vector>
+#include <algorithm>
+
+// TLS handshake (LRCLIB) plus the poll call chain overflowed the
+// default 8KB loop stack (Guru Meditation in mbedtls ecp_mul_comb).
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
+static const int SCREEN_W = 240;
+static const int SCREEN_H = 135;
+static const char* MEDIA_DIR = "/media";
+static const char* AP_SSID = "Aiixi-clip";
+static const char* AP_PASSWORD = "aiixi-clip";
+static const uint32_t MUSIC_POLL_MS = 1000;
+static const uint32_t PHOTO_ADVANCE_MS = 10000;
+
+// ---------------------------------------------------------------- config
+
+static const int MAX_WIFI_PROFILES = 5;
+
+struct WifiProfile {
+  String ssid;
+  String pass;
+  bool hotspot = false;  // true: media_control is the gateway (phone)
+};
+
+struct Config {
+  WifiProfile wifi[MAX_WIFI_PROFILES];
+  String mediaUrl = "http://192.168.0.119:8080";
+  String mediaKey;
+  String webPassword;  // empty = WebUI has no auth (avoid lockout)
+  uint8_t brightness = 180;
+  uint8_t rotation = 1;  // 1 = normal landscape, 3 = flipped 180
+  uint8_t mode = 0;  // 0 = media, 1 = music
+};
+
+static Config cfg;
+static Preferences prefs;
+static WebServer server(80);
+static bool apMode = false;
+static bool uploadActive = false;  // pause polling/GIF while uploading
+static bool serverStarted = false;
+static int connectedProfile = -1;  // index into cfg.wifi, -1 = none
+
+static void saveConfig() {
+  prefs.begin("aiixi-clip", false);
+  for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+    prefs.putString(("ssid" + String(i)).c_str(), cfg.wifi[i].ssid);
+    prefs.putString(("pass" + String(i)).c_str(), cfg.wifi[i].pass);
+    prefs.putUChar(("type" + String(i)).c_str(), cfg.wifi[i].hotspot ? 1 : 0);
+  }
+  prefs.putString("media_url", cfg.mediaUrl);
+  prefs.putString("media_key", cfg.mediaKey);
+  prefs.putString("web_pass", cfg.webPassword);
+  prefs.putUChar("brightness", cfg.brightness);
+  prefs.putUChar("rotation", cfg.rotation);
+  prefs.end();
+}
+
+static void loadConfig() {
+  prefs.begin("aiixi-clip", true);
+  bool migrated = false;
+  if (prefs.isKey("ssid0")) {
+    for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+      cfg.wifi[i].ssid = prefs.getString(("ssid" + String(i)).c_str(), "");
+      cfg.wifi[i].pass = prefs.getString(("pass" + String(i)).c_str(), "");
+      cfg.wifi[i].hotspot =
+          prefs.getUChar(("type" + String(i)).c_str(), 0) != 0;
+    }
+  } else if (prefs.isKey("ssid") || prefs.isKey("ssid2")) {
+    // Migrate the old two-profile layout: home first, hotspot second.
+    cfg.wifi[0].ssid = prefs.getString("ssid", "");
+    cfg.wifi[0].pass = prefs.getString("pass", "");
+    cfg.wifi[0].hotspot = false;
+    cfg.wifi[1].ssid = prefs.getString("ssid2", "");
+    cfg.wifi[1].pass = prefs.getString("pass2", "");
+    cfg.wifi[1].hotspot = true;
+    migrated = true;
+  }
+  cfg.mediaUrl = prefs.getString("media_url", cfg.mediaUrl);
+  cfg.mediaKey = prefs.getString("media_key", "");
+  cfg.webPassword = prefs.getString("web_pass", "");
+  cfg.brightness = prefs.getUChar("brightness", cfg.brightness);
+  cfg.rotation = prefs.getUChar("rotation", cfg.rotation);
+  if (cfg.rotation != 1 && cfg.rotation != 3) cfg.rotation = 1;
+  cfg.mode = prefs.getUChar("mode", 0);
+  prefs.end();
+  while (cfg.mediaUrl.endsWith("/")) cfg.mediaUrl.remove(cfg.mediaUrl.length() - 1);
+  if (migrated) {
+    Serial.println("config: migrated old WiFi profiles");
+    saveConfig();
+  }
+}
+
+static void saveMode() {
+  prefs.begin("aiixi-clip", false);
+  prefs.putUChar("mode", cfg.mode);
+  prefs.end();
+}
+
+static void saveRotation() {
+  prefs.begin("aiixi-clip", false);
+  prefs.putUChar("rotation", cfg.rotation);
+  prefs.end();
+}
+
+// media_control base URL for the current connection. On a hotspot-type
+// profile the phone itself is the gateway, so the LAN address in
+// cfg.mediaUrl is unreachable; use the gateway IP with the same port.
+static String effectiveMediaUrl() {
+  if (connectedProfile < 0 || connectedProfile >= MAX_WIFI_PROFILES ||
+      !cfg.wifi[connectedProfile].hotspot) {
+    return cfg.mediaUrl;
+  }
+  int port = 8080;
+  int scheme = cfg.mediaUrl.indexOf("://");
+  int colon = cfg.mediaUrl.indexOf(':', scheme >= 0 ? scheme + 3 : 0);
+  if (colon >= 0) {
+    int parsed = cfg.mediaUrl.substring(colon + 1).toInt();
+    if (parsed > 0) port = parsed;
+  }
+  return "http://" + WiFi.gatewayIP().toString() + ":" + String(port);
+}
+
+// ---------------------------------------------------------------- text
+
+// True when the UTF-8 string contains hiragana or katakana, in which
+// case the Japanese efont is a better match than the Chinese one.
+static bool containsKana(const String& s) {
+  for (size_t i = 0; i + 2 < s.length(); i++) {
+    uint8_t a = (uint8_t)s[i], b = (uint8_t)s[i + 1];
+    // U+3040..U+30FF encodes as E3 81/82/83 xx in UTF-8.
+    if (a == 0xE3 && (b == 0x81 || b == 0x82 || b == 0x83)) return true;
+  }
+  return false;
+}
+
+static const lgfx::IFont* pickFont(const String& s, int size) {
+  bool ja = containsKana(s);
+  if (size >= 16) return ja ? (const lgfx::IFont*)&lgfx::fonts::efontJA_16
+                            : (const lgfx::IFont*)&lgfx::fonts::efontTW_16;
+  if (size >= 14) return ja ? (const lgfx::IFont*)&lgfx::fonts::efontJA_14
+                            : (const lgfx::IFont*)&lgfx::fonts::efontTW_14;
+  return ja ? (const lgfx::IFont*)&lgfx::fonts::efontJA_12
+            : (const lgfx::IFont*)&lgfx::fonts::efontTW_12;
+}
+
+static size_t utf8Len(const String& s, size_t i) {
+  uint8_t c = (uint8_t)s[i];
+  if (c < 0x80) return 1;
+  if ((c & 0xE0) == 0xC0) return 2;
+  if ((c & 0xF0) == 0xE0) return 3;
+  if ((c & 0xF8) == 0xF0) return 4;
+  return 1;
+}
+
+// Draw text wrapped to maxWidth, at most maxLines lines.
+static void drawWrapped(const String& text, int x, int y, int maxWidth,
+                        int fontSize, uint16_t color, int maxLines) {
+  auto& d = M5.Display;
+  d.setFont(pickFont(text, fontSize));
+  d.setTextColor(color, TFT_BLACK);
+  d.setTextDatum(top_left);
+  int lineH = fontSize + 3;
+  size_t start = 0;
+  for (int line = 0; line < maxLines && start < text.length(); line++) {
+    size_t end = start;
+    size_t lastFit = start;
+    while (end < text.length()) {
+      if (text[end] == '\n') break;
+      size_t next = end + utf8Len(text, end);
+      if (d.textWidth(text.substring(start, next)) > maxWidth) break;
+      end = next;
+      lastFit = end;
+    }
+    if (lastFit == start && end < text.length()) {
+      lastFit = start + utf8Len(text, start);
+    }
+    String part = text.substring(start, lastFit);
+    part.trim();
+    d.drawString(part, x, y + line * lineH);
+    start = lastFit;
+    if (start < text.length() && text[start] == '\n') start++;
+    while (start < text.length() && text[start] == ' ') start++;
+  }
+}
+
+static void drawBattery() {
+  int level = M5.Power.getBatteryLevel();
+  if (level < 0) return;
+  auto& d = M5.Display;
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextColor(0x8C71, TFT_BLACK);
+  d.setTextDatum(top_right);
+  d.drawString(String(level) + "%", SCREEN_W - 3, 2);
+  d.setTextDatum(top_left);
+}
+
+static void drawStatus(const String& title, const String& detail) {
+  M5.Display.fillScreen(TFT_BLACK);
+  drawWrapped(title, 10, 30, SCREEN_W - 20, 16, TFT_WHITE, 2);
+  if (detail.length()) drawWrapped(detail, 10, 75, SCREEN_W - 20, 14, 0xBDF7, 3);
+  drawBattery();
+}
+
+// ---------------------------------------------------------------- media mode
+
+static std::vector<String> mediaFiles;
+static int mediaIndex = 0;
+static uint32_t mediaShownAt = 0;
+static bool mediaDirty = true;
+
+static AnimatedGIF gif;
+static File gifFile;
+static bool gifOpen = false;
+static uint32_t gifNextFrameAt = 0;
+static bool gifEnded = false;  // last frame shown, reopen when due
+static int gifDstX = 0, gifDstY = 0, gifDstW = SCREEN_W, gifDstH = SCREEN_H;
+static int gifSrcW = 1, gifSrcH = 1;
+static int gifLastDstY = -1;
+static uint16_t gifLineBuf[SCREEN_W];
+
+static bool hasExt(const String& name, const char* ext) {
+  String n = name;
+  n.toLowerCase();
+  return n.endsWith(ext);
+}
+
+static void refreshMediaList() {
+  mediaFiles.clear();
+  File dir = LittleFS.open(MEDIA_DIR);
+  if (!dir) return;
+  File f = dir.openNextFile();
+  while (f) {
+    String name = f.name();
+    if (!f.isDirectory() &&
+        (hasExt(name, ".gif") || hasExt(name, ".jpg") || hasExt(name, ".jpeg"))) {
+      mediaFiles.push_back(name);
+    }
+    f = dir.openNextFile();
+  }
+  std::sort(mediaFiles.begin(), mediaFiles.end());
+  if (mediaIndex >= (int)mediaFiles.size()) mediaIndex = 0;
+}
+
+// AnimatedGIF file callbacks backed by LittleFS.
+static void* gifOpenCb(const char* filename, int32_t* pFileSize) {
+  gifFile = LittleFS.open(filename, "r");
+  if (!gifFile) return nullptr;
+  *pFileSize = gifFile.size();
+  return &gifFile;
+}
+static void gifCloseCb(void*) { if (gifFile) gifFile.close(); }
+static int32_t gifReadCb(GIFFILE* pFile, uint8_t* pBuf, int32_t iLen) {
+  File* f = (File*)pFile->fHandle;
+  if (!f) return 0;
+  if (pFile->iSize - pFile->iPos < iLen) iLen = pFile->iSize - pFile->iPos;
+  if (iLen <= 0) return 0;
+  int32_t got = (int32_t)f->read(pBuf, iLen);
+  pFile->iPos += got;
+  return got;
+}
+static int32_t gifSeekCb(GIFFILE* pFile, int32_t iPosition) {
+  File* f = (File*)pFile->fHandle;
+  if (!f) return 0;
+  if (iPosition < 0) iPosition = 0;
+  else if (iPosition >= pFile->iSize) iPosition = pFile->iSize - 1;
+  pFile->iPos = iPosition;
+  f->seek(iPosition);
+  return iPosition;
+}
+
+// One source line of palette indices, scaled nearest-neighbour into
+// the destination rectangle. Transparent pixels are drawn black;
+// partial-frame GIFs composite over the previous frame otherwise.
+static void gifDrawCb(GIFDRAW* pDraw) {
+  int srcY = pDraw->iY + pDraw->y;
+  int dstY = gifDstY + (int)((int64_t)srcY * gifDstH / gifSrcH);
+  if (dstY < 0 || dstY >= SCREEN_H) return;
+  if (dstY == gifLastDstY && gifDstH < gifSrcH) return;
+  gifLastDstY = dstY;
+
+  int dstX0 = gifDstX + (int)((int64_t)pDraw->iX * gifDstW / gifSrcW);
+  int dstX1 = gifDstX + (int)((int64_t)(pDraw->iX + pDraw->iWidth) * gifDstW / gifSrcW);
+  if (dstX1 <= dstX0) dstX1 = dstX0 + 1;
+  for (int dx = dstX0; dx < dstX1 && dx < SCREEN_W; dx++) {
+    if (dx < 0) continue;
+    int sx = (int)((int64_t)(dx - gifDstX) * gifSrcW / gifDstW) - pDraw->iX;
+    if (sx < 0) sx = 0;
+    if (sx >= pDraw->iWidth) sx = pDraw->iWidth - 1;
+    uint8_t idx = pDraw->pPixels[sx];
+    gifLineBuf[dx] = (pDraw->ucHasTransparency && idx == pDraw->ucTransparent)
+                         ? (uint16_t)TFT_BLACK
+                         : pDraw->pPalette[idx];
+  }
+  int dstYEnd = gifDstY + (int)((int64_t)(srcY + 1) * gifDstH / gifSrcH);
+  if (dstYEnd <= dstY) dstYEnd = dstY + 1;
+  for (int y = dstY; y < dstYEnd && y < SCREEN_H; y++) {
+    M5.Display.pushImage(0, y, SCREEN_W, 1, gifLineBuf);
+  }
+}
+
+static void closeGif() {
+  if (gifOpen) {
+    gif.close();
+    gifOpen = false;
+  }
+}
+
+// Minimal JPEG dimension reader (SOF0/SOF1/SOF2 scan) for scale-to-fit.
+static bool jpegSize(const String& path, int& w, int& h) {
+  File f = LittleFS.open(path, "r");
+  if (!f) return false;
+  uint8_t buf[4];
+  if (f.read(buf, 2) != 2 || buf[0] != 0xFF || buf[1] != 0xD8) { f.close(); return false; }
+  while (f.available() > 4) {
+    if (f.read(buf, 2) != 2) break;
+    if (buf[0] != 0xFF) break;
+    uint8_t marker = buf[1];
+    if (marker == 0xD9 || marker == 0xDA) break;
+    if (f.read(buf, 2) != 2) break;
+    int len = (buf[0] << 8) | buf[1];
+    if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+      uint8_t sof[5];
+      if (f.read(sof, 5) != 5) break;
+      h = (sof[1] << 8) | sof[2];
+      w = (sof[3] << 8) | sof[4];
+      f.close();
+      return w > 0 && h > 0;
+    }
+    f.seek(f.position() + len - 2);
+  }
+  f.close();
+  return false;
+}
+
+static void showMediaFile() {
+  closeGif();
+  mediaShownAt = millis();
+  if (mediaFiles.empty()) {
+    drawStatus("沒有媒體檔案",
+               apMode ? String("連上 WiFi 熱點 ") + AP_SSID + "，開 192.168.4.1 上傳 GIF / 照片"
+                      : String("開 http://") + WiFi.localIP().toString() + " 上傳 GIF / 照片");
+    return;
+  }
+  String name = mediaFiles[mediaIndex];
+  String path = String(MEDIA_DIR) + "/" + name;
+  M5.Display.fillScreen(TFT_BLACK);
+  memset(gifLineBuf, 0, sizeof(gifLineBuf));
+
+  if (hasExt(name, ".gif")) {
+    gif.begin(GIF_PALETTE_RGB565_BE);
+    if (gif.open(path.c_str(), gifOpenCb, gifCloseCb, gifReadCb, gifSeekCb, gifDrawCb)) {
+      gifOpen = true;
+      gifSrcW = max(1, gif.getCanvasWidth());
+      gifSrcH = max(1, gif.getCanvasHeight());
+      float scale = min((float)SCREEN_W / gifSrcW, (float)SCREEN_H / gifSrcH);
+      gifDstW = max(1, (int)(gifSrcW * scale));
+      gifDstH = max(1, (int)(gifSrcH * scale));
+      gifDstX = (SCREEN_W - gifDstW) / 2;
+      gifDstY = (SCREEN_H - gifDstH) / 2;
+      gifLastDstY = -1;
+      gifNextFrameAt = 0;
+      gifEnded = false;
+      Serial.printf("gif: %s %dx%d -> %dx%d\n", name.c_str(), gifSrcW,
+                    gifSrcH, gifDstW, gifDstH);
+    } else {
+      drawStatus("GIF 開啟失敗", name);
+    }
+  } else {
+    int w = 0, h = 0;
+    float scale = 1.0f;
+    if (jpegSize(path, w, h)) {
+      scale = min((float)SCREEN_W / w, (float)SCREEN_H / h);
+    }
+    int dw = (int)(w * scale), dh = (int)(h * scale);
+    int x = (SCREEN_W - dw) / 2, y = (SCREEN_H - dh) / 2;
+    // M5GFX has no DataWrapper for LittleFS, so decode from memory.
+    bool ok = false;
+    File f = LittleFS.open(path, "r");
+    if (f) {
+      size_t len = f.size();
+      uint8_t* buf = (uint8_t*)ps_malloc(len);
+      if (!buf) buf = (uint8_t*)malloc(len);
+      if (buf && f.read(buf, len) == len) {
+        // Both scale arguments are required; scale_y defaults to 0.
+        ok = M5.Display.drawJpg(buf, len, x, y, SCREEN_W, SCREEN_H,
+                                0, 0, scale, scale);
+      }
+      free(buf);
+      f.close();
+    }
+    if (!ok) {
+      drawStatus("照片開啟失敗", name + "（只支援 baseline JPEG）");
+    }
+  }
+  drawBattery();
+}
+
+static void mediaLoop() {
+  if (uploadActive) return;  // keep the loop free for the upload
+  if (mediaDirty) {
+    mediaDirty = false;
+    refreshMediaList();
+    showMediaFile();
+  }
+  if (gifOpen && millis() >= gifNextFrameAt) {
+    if (gifEnded) {  // last frame had its delay: reopen to loop
+      showMediaFile();
+      return;
+    }
+    int delayMs = 0;
+    gifLastDstY = -1;
+    int rc = gif.playFrame(false, &delayMs);
+    if (delayMs < 20) delayMs = 20;
+    if (delayMs > 1000) delayMs = 1000;
+    gifNextFrameAt = millis() + delayMs;
+    if (rc == 0) {
+      gifEnded = true;  // hold the last frame for its delay, then loop
+    } else if (rc < 0) {
+      Serial.printf("gif: playFrame error %d, reopening\n",
+                    gif.getLastError());
+      gifEnded = true;
+    }
+  }
+  if (!gifOpen && mediaFiles.size() > 1 &&
+      millis() - mediaShownAt >= PHOTO_ADVANCE_MS) {
+    mediaIndex = (mediaIndex + 1) % mediaFiles.size();
+    showMediaFile();
+  }
+}
+
+static void mediaNext() {
+  if (mediaFiles.empty()) { mediaDirty = true; return; }
+  mediaIndex = (mediaIndex + 1) % mediaFiles.size();
+  showMediaFile();
+}
+
+// ---------------------------------------------------------------- music mode
+
+struct LyricLine {
+  int32_t timeMs;
+  String text;
+};
+
+struct TrackState {
+  bool valid = false;
+  bool reachable = false;
+  String title, artist, album;
+  int64_t durationMs = 0;
+  int64_t positionMs = 0;
+  bool isPlaying = false;
+  uint32_t polledAt = 0;
+  int64_t timestampMs = 0;  // media_control snapshot time (phone clock)
+  String lastError;  // why the last poll failed, shown on screen
+};
+
+static TrackState track;
+static int64_t serverOffsetMs = 0;  // phone clock minus device millis
+static bool serverOffsetValid = false;
+static std::vector<LyricLine> lyrics;
+static String lyricsKey;       // track identity the lyrics belong to
+static String plainLyrics;     // fallback when no synced lyrics
+static int currentLyricIdx = -2;
+static int lastCountdownSec = -1;  // interlude countdown on screen
+static String drawnTrackKey;   // identity currently on screen
+static uint32_t lastPollAt = 0;
+static uint32_t lastProgressAt = 0;
+static bool musicDirty = true;
+static int pollFailStreak = 0;  // consecutive failed polls
+static int idleStreak = 0;      // consecutive successful-but-idle polls
+static int lyricsAttempts = 0;
+static bool controlMenuOpen = false;
+static int controlMenuSel = 0;
+static uint32_t controlMenuAt = 0;  // last button press in the menu
+static uint32_t lyricsRetryAt = 0;
+
+static String urlEncode(const String& s) {
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      char buf[4];
+      snprintf(buf, sizeof(buf), "%%%02X", c);
+      out += buf;
+    }
+  }
+  return out;
+}
+
+static String trackKeyOf(const TrackState& t) {
+  return t.title + "\n" + t.artist + "\n" + String((long)(t.durationMs / 1000));
+}
+
+// Parse LRC text ("[mm:ss.xx] words" per line) into timed lines.
+// Works on the raw C string so the lyrics are never copied wholesale.
+static void parseLrc(const char* lrc) {
+  lyrics.clear();
+  const char* p = lrc;
+  while (*p) {
+    const char* nl = strchr(p, '\n');
+    size_t len = nl ? (size_t)(nl - p) : strlen(p);
+    String line(p, len);
+    p = nl ? nl + 1 : p + len;
+    line.trim();
+    // A line may carry several timestamps; take the first, strip all.
+    int32_t timeMs = -1;
+    while (line.startsWith("[")) {
+      int close = line.indexOf(']');
+      if (close < 0) break;
+      String tag = line.substring(1, close);
+      int colon = tag.indexOf(':');
+      if (colon > 0 && isDigit(tag[0])) {
+        int mm = tag.substring(0, colon).toInt();
+        float ss = tag.substring(colon + 1).toFloat();
+        if (timeMs < 0) timeMs = mm * 60000 + (int32_t)(ss * 1000);
+      }
+      line = line.substring(close + 1);
+      line.trim();
+    }
+    if (timeMs >= 0 && line.length()) lyrics.push_back({timeMs, line});
+  }
+  std::sort(lyrics.begin(), lyrics.end(),
+            [](const LyricLine& a, const LyricLine& b) { return a.timeMs < b.timeMs; });
+}
+
+
+// ------------------------------------------------------------------
+// HTTP body pull-stream for ArduinoJson.
+//
+// HTTPClient::getStream() returns the raw socket: chunked transfer
+// encoding is NOT decoded, and a momentary network stall looks like
+// EOF to ArduinoJson (the intermittent InvalidInput seen on device).
+// This adapter fixes both: it de-chunks when needed, bounds reads by
+// Content-Length, and blocks (with an inactivity timeout) instead of
+// returning -1 while the connection is still open.
+class HttpBodyStream : public Stream {
+ public:
+  HttpBodyStream(Client* client, bool chunked, int32_t contentLength)
+      : client_(client),
+        chunked_(chunked),
+        remaining_(chunked ? 0 : contentLength) {
+    if (!chunked_ && contentLength < 0) setUnbounded();
+  }
+
+  // Bytes of decoded body delivered to the reader so far.
+  size_t totalRead() const { return totalRead_; }
+  bool truncated() const { return truncated_; }
+
+  int available() override {
+    if (peeked_ >= 0) return 1;
+    if (bufPos_ < bufLen_) return bufLen_ - bufPos_;
+    if (done_) return 0;
+    int n = client_->available();
+    if (remaining_ > 0 && n > remaining_) n = remaining_;
+    // Report at least 1 while more may come: read() blocks properly,
+    // and ArduinoJson must not mistake a stall for end of input.
+    return n > 0 ? n : 1;
+  }
+
+  // Buffered: ArduinoJson reads byte by byte, and an unbuffered
+  // socket read per byte made a 255KB response take 10 seconds.
+  int read() override {
+    if (peeked_ >= 0) {
+      int c = peeked_;
+      peeked_ = -1;
+      return c;
+    }
+    if (bufPos_ >= bufLen_) {
+      bufLen_ = readRaw(buf_, sizeof(buf_));
+      bufPos_ = 0;
+      if (bufLen_ == 0) return -1;
+    }
+    return buf_[bufPos_++];
+  }
+
+  int peek() override {
+    if (peeked_ < 0) peeked_ = read();
+    return peeked_;
+  }
+
+  size_t readBytes(char* buffer, size_t length) override {
+    size_t got = 0;
+    if (peeked_ >= 0 && length > 0) {
+      buffer[0] = (char)peeked_;
+      peeked_ = -1;
+      got = 1;
+    }
+    while (got < length && bufPos_ < bufLen_) {
+      buffer[got++] = (char)buf_[bufPos_++];
+    }
+    if (got < length) {
+      got += readRaw((uint8_t*)buffer + got, length - got);
+    }
+    return got;
+  }
+
+  size_t write(uint8_t) override { return 0; }
+
+ private:
+  // Wait until at least one byte is available, the connection closes,
+  // or the inactivity timeout expires. Returns false on EOF/timeout.
+  bool waitReadable() {
+    uint32_t start = millis();
+    while (client_->available() == 0) {
+      if (!client_->connected()) return false;
+      if (millis() - start > 6000) {
+        truncated_ = true;
+        return false;
+      }
+      delay(1);
+    }
+    return true;
+  }
+
+  // Read one CRLF-terminated line directly from the socket (chunk
+  // headers and trailers). Returns false on EOF/timeout.
+  bool readSocketLine(char* buf, size_t cap) {
+    size_t n = 0;
+    while (n + 1 < cap) {
+      if (!waitReadable()) return false;
+      int c = client_->read();
+      if (c < 0) continue;
+      if (c == '\n') break;
+      if (c != '\r') buf[n++] = (char)c;
+    }
+    buf[n] = '\0';
+    return true;
+  }
+
+  // Advance to the next chunk when chunked. Sets done_ at the end.
+  bool nextChunk() {
+    char line[32];
+    if (!readSocketLine(line, sizeof(line))) {
+      done_ = true;
+      truncated_ = true;
+      return false;
+    }
+    long size = strtol(line, nullptr, 16);  // extensions after ';' ignored
+    if (size <= 0) {
+      // Terminal chunk: swallow trailer headers up to the empty line.
+      while (readSocketLine(line, sizeof(line)) && line[0] != '\0') {
+      }
+      done_ = true;
+      return false;
+    }
+    remaining_ = (int32_t)size;
+    return true;
+  }
+
+  // Consume the CRLF that follows each chunk's data.
+  void consumeChunkCrlf() {
+    char line[8];
+    readSocketLine(line, sizeof(line));
+  }
+
+  size_t readRaw(uint8_t* dst, size_t want) {
+    size_t got = 0;
+    while (got < want && !done_) {
+      if (remaining_ == 0) {
+        if (chunked_) {
+          if (!nextChunk()) break;
+        } else if (remaining_ == 0 && bounded_) {
+          done_ = true;
+          break;
+        }
+        // Unbounded (no length, not chunked): read until close.
+      }
+      size_t ask = want - got;
+      if (remaining_ > 0 && ask > (size_t)remaining_) ask = remaining_;
+      if (!waitReadable()) {
+        done_ = true;
+        if (remaining_ > 0) truncated_ = true;
+        break;
+      }
+      int avail = client_->available();
+      if (avail <= 0) continue;
+      if (ask > (size_t)avail) ask = avail;
+      int n = client_->read(dst + got, ask);
+      if (n <= 0) continue;
+      if (remaining_ > 0) remaining_ -= n;
+      got += n;
+      totalRead_ += n;
+      if (chunked_ && remaining_ == 0) consumeChunkCrlf();
+    }
+    return got;
+  }
+
+  Client* client_;
+  bool chunked_;
+  bool bounded_ = true;
+  int32_t remaining_;  // bytes left in chunk / body; -1 = until close
+  bool done_ = false;
+  bool truncated_ = false;
+  int peeked_ = -1;
+  size_t totalRead_ = 0;
+  uint8_t buf_[4096];
+  size_t bufPos_ = 0;
+  size_t bufLen_ = 0;
+
+
+ public:
+  // Call when the server sent neither chunked nor Content-Length.
+  void setUnbounded() {
+    bounded_ = false;
+    remaining_ = -1;
+  }
+};
+
+// ArduinoJson allocator backed by PSRAM, so large filtered documents
+// (LRCLIB search results) do not exhaust internal RAM.
+struct PsramAllocator : ArduinoJson::Allocator {
+  void* allocate(size_t size) override {
+    void* p = ps_malloc(size);
+    return p ? p : malloc(size);
+  }
+  void deallocate(void* p) override { free(p); }
+  void* reallocate(void* p, size_t size) override {
+    void* q = ps_realloc(p, size);
+    return q ? q : realloc(p, size);
+  }
+};
+static PsramAllocator psramAllocator;
+
+// Fetch lyrics for the current track from LRCLIB. Blocking; called
+// once per track change. Certificate validation is skipped (the
+// device carries no root CA store); this is a public read-only API.
+// One LRCLIB request; fills lyrics/plainLyrics on success.
+// isSearch=true expects an array and picks the closest duration.
+static bool lrclibQuery(const String& url, bool isSearch) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(4000);
+  http.setUserAgent("Aiixi-clip/1.0 (M5StickC Plus2 DIY display)");
+  static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
+  http.collectHeaders(kHeaders, 2);
+  if (!http.begin(client, url)) {
+    Serial.println("lrclib: begin failed");
+    return false;
+  }
+  int code = http.GET();
+  bool ok = false;
+  if (code == HTTP_CODE_OK) {
+    // Filter keeps only the fields we use; search responses carry
+    // many full lyric texts and must not land in internal RAM whole.
+    JsonDocument filter(&psramAllocator);
+    JsonObject fRec = isSearch ? filter[0].to<JsonObject>()
+                               : filter.to<JsonObject>();
+    fRec["syncedLyrics"] = true;
+    fRec["plainLyrics"] = true;
+    fRec["duration"] = true;
+    bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
+    HttpBodyStream body(http.getStreamPtr(), chunked, http.getSize());
+    JsonDocument doc(&psramAllocator);
+    DeserializationError err =
+        deserializeJson(doc, body, DeserializationOption::Filter(filter));
+    if (err == DeserializationError::Ok) {
+      JsonObject rec;
+      if (isSearch) {
+        long want = (long)(track.durationMs / 1000);
+        long bestDiff = 1000000;
+        for (JsonObject r : doc.as<JsonArray>()) {
+          const char* synced = r["syncedLyrics"] | "";
+          if (!synced[0]) continue;
+          long diff = labs((long)(r["duration"] | 0.0) - want);
+          if (diff < bestDiff) { bestDiff = diff; rec = r; }
+        }
+        Serial.printf("lrclib search: %u results, best duration diff %ld\n",
+                      (unsigned)doc.as<JsonArray>().size(), bestDiff);
+        if (bestDiff > 30) rec = JsonObject();  // too far off, skip
+      } else {
+        rec = doc.as<JsonObject>();
+      }
+      if (!rec.isNull()) {
+        const char* synced = rec["syncedLyrics"] | "";
+        const char* plain = rec["plainLyrics"] | "";
+        Serial.printf("lrclib picked: synced %u chars, plain %u chars\n",
+                      (unsigned)strlen(synced), (unsigned)strlen(plain));
+        if (synced[0]) parseLrc(synced);
+        if (lyrics.empty() && plain[0]) plainLyrics = plain;
+        ok = !lyrics.empty() || plainLyrics.length() > 0;
+      }
+    } else {
+      Serial.printf("lrclib: JSON %s after %u bytes\n", err.c_str(),
+                    (unsigned)body.totalRead());
+    }
+  }
+  Serial.printf("lrclib %s: HTTP %d, %u synced lines, plain %u chars\n",
+                isSearch ? "search" : "get", code, (unsigned)lyrics.size(),
+                (unsigned)plainLyrics.length());
+  http.end();
+  return ok;
+}
+
+// ------------------------------------------------------------------
+// Fallback lyric providers: NetEase, then Kugou. Both are unofficial
+// public endpoints, no key; only synced LRC is used. Same pattern as
+// lrclibQuery: insecure TLS, 4s timeout, filtered streaming parse.
+
+// One HTTPS JSON request (GET, or POST form when postBody != nullptr).
+// Returns the HTTP code; doc is filled only on 200 + clean parse.
+static int httpsJson(const char* tag, const String& url,
+                     const String* postBody, const char* referer,
+                     JsonDocument& filter, JsonDocument& doc) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(4000);
+  http.setUserAgent(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36");
+  static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
+  http.collectHeaders(kHeaders, 2);
+  if (!http.begin(client, url)) {
+    Serial.printf("%s: begin failed\n", tag);
+    return -1;
+  }
+  if (referer) http.addHeader("Referer", referer);
+  int code;
+  if (postBody) {
+    http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+    code = http.POST(*postBody);
+  } else {
+    code = http.GET();
+  }
+  if (code == HTTP_CODE_OK) {
+    bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
+    HttpBodyStream body(http.getStreamPtr(), chunked, http.getSize());
+    DeserializationError err =
+        deserializeJson(doc, body, DeserializationOption::Filter(filter));
+    if (err != DeserializationError::Ok) {
+      Serial.printf("%s: JSON %s after %u bytes\n", tag, err.c_str(),
+                    (unsigned)body.totalRead());
+      code = -2;
+    }
+  }
+  Serial.printf("%s: HTTP %d\n", tag, code);
+  http.end();
+  return code;
+}
+
+static bool netEaseLyrics(const String& clean, const String& artist) {
+  String keyword = clean + " " + artist;
+  JsonDocument filter(&psramAllocator);
+  JsonObject fSong = filter["result"]["songs"][0].to<JsonObject>();
+  fSong["id"] = true;
+  fSong["name"] = true;
+  fSong["dt"] = true;        // cloudsearch: duration ms
+  fSong["duration"] = true;  // legacy search: duration ms
+  JsonDocument doc(&psramAllocator);
+  String body = "s=" + urlEncode(keyword) + "&type=1&limit=5&offset=0";
+  int code = httpsJson("netease search",
+                       "https://music.163.com/api/cloudsearch/pc", &body,
+                       "https://music.163.com/", filter, doc);
+  if (code != HTTP_CODE_OK ||
+      doc["result"]["songs"].as<JsonArray>().size() == 0) {
+    doc.clear();
+    code = httpsJson("netease search (legacy)",
+                     "https://music.163.com/api/search/pc?s=" +
+                         urlEncode(keyword) + "&type=1&limit=5&offset=0",
+                     nullptr, "https://music.163.com/", filter, doc);
+    if (code != HTTP_CODE_OK) return false;
+  }
+  JsonArray songs = doc["result"]["songs"].as<JsonArray>();
+  long long bestId = 0;
+  long bestDiff = 1000000;
+  for (JsonObject song : songs) {
+    long long ms = song["dt"] | 0LL;
+    if (ms == 0) ms = song["duration"] | 0LL;
+    if (ms == 0) continue;
+    long diff = labs((long)(ms / 1000) - (long)(track.durationMs / 1000));
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestId = song["id"] | 0LL;
+    }
+  }
+  Serial.printf("netease search: %u results, best duration diff %ld\n",
+                (unsigned)songs.size(), bestDiff);
+  if (!bestId || bestDiff > 30) return false;
+
+  JsonDocument lfilter(&psramAllocator);
+  lfilter["lrc"]["lyric"] = true;
+  JsonDocument ldoc(&psramAllocator);
+  code = httpsJson("netease lyric",
+                   "https://music.163.com/api/song/lyric?id=" +
+                       String(bestId) + "&lv=1&kv=1&tv=-1",
+                   nullptr, "https://music.163.com/", lfilter, ldoc);
+  if (code != HTTP_CODE_OK) return false;
+  const char* lrc = ldoc["lrc"]["lyric"] | "";
+  if (lrc[0]) parseLrc(lrc);
+  Serial.printf("netease: %u synced lines\n", (unsigned)lyrics.size());
+  return !lyrics.empty();
+}
+
+static bool kugouLyrics(const String& clean, const String& artist) {
+  String keyword = clean + " " + artist;
+  JsonDocument filter(&psramAllocator);
+  JsonObject fInfo = filter["data"]["info"][0].to<JsonObject>();
+  fInfo["hash"] = true;
+  fInfo["duration"] = true;  // seconds
+  fInfo["songname"] = true;
+  JsonDocument doc(&psramAllocator);
+  int code = httpsJson(
+      "kugou search",
+      "https://mobileservice.kugou.com/api/v3/search/song?format=json"
+      "&keyword=" +
+          urlEncode(keyword) + "&page=1&pagesize=5&showtype=1",
+      nullptr, nullptr, filter, doc);
+  if (code != HTTP_CODE_OK) return false;
+  JsonArray info = doc["data"]["info"].as<JsonArray>();
+  String bestHash;
+  long bestDiff = 1000000;
+  for (JsonObject song : info) {
+    const char* hash = song["hash"] | "";
+    long dur = song["duration"] | 0L;
+    if (!hash[0] || dur == 0) continue;
+    long diff = labs(dur - (long)(track.durationMs / 1000));
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestHash = hash;
+    }
+  }
+  Serial.printf("kugou search: %u results, best duration diff %ld\n",
+                (unsigned)info.size(), bestDiff);
+  if (!bestHash.length() || bestDiff > 30) return false;
+
+  JsonDocument cfilter(&psramAllocator);
+  JsonObject fCand = cfilter["candidates"][0].to<JsonObject>();
+  fCand["id"] = true;
+  fCand["accesskey"] = true;
+  fCand["duration"] = true;  // ms
+  JsonDocument cdoc(&psramAllocator);
+  code = httpsJson("kugou candidates",
+                   "https://lyrics.kugou.com/search?ver=1&man=yes"
+                   "&client=mobi&keyword=" +
+                       urlEncode(keyword) +
+                       "&duration=" + String((long)track.durationMs) +
+                       "&hash=" + bestHash,
+                   nullptr, nullptr, cfilter, cdoc);
+  if (code != HTTP_CODE_OK) return false;
+  JsonArray cands = cdoc["candidates"].as<JsonArray>();
+  String bestId, bestKey;
+  bestDiff = 1000000;
+  for (JsonObject cand : cands) {
+    const char* key = cand["accesskey"] | "";
+    if (!key[0]) continue;
+    long ms = cand["duration"] | 0L;
+    long diff = ms ? labs(ms / 1000 - (long)(track.durationMs / 1000)) : 0;
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestKey = key;
+      // id arrives as a number on some responses, a string on others.
+      bestId = cand["id"].is<const char*>()
+                   ? String(cand["id"] | "")
+                   : String(cand["id"] | 0LL);
+    }
+  }
+  Serial.printf("kugou candidates: %u results, best duration diff %ld\n",
+                (unsigned)cands.size(), bestDiff);
+  if (!bestId.length() || !bestKey.length() || bestDiff > 30) return false;
+
+  JsonDocument dfilter(&psramAllocator);
+  dfilter["content"] = true;
+  JsonDocument ddoc(&psramAllocator);
+  code = httpsJson("kugou download",
+                   "https://lyrics.kugou.com/download?ver=1&client=pc&id=" +
+                       bestId + "&accesskey=" + urlEncode(bestKey) +
+                       "&fmt=lrc&charset=utf8",
+                   nullptr, nullptr, dfilter, ddoc);
+  if (code != HTTP_CODE_OK) return false;
+  const char* b64 = ddoc["content"] | "";
+  size_t b64Len = strlen(b64);
+  if (!b64Len) return false;
+  size_t cap = b64Len * 3 / 4 + 1;
+  char* buf = (char*)ps_malloc(cap);
+  if (!buf) buf = (char*)malloc(cap);
+  if (!buf) {
+    Serial.println("kugou: out of memory for lyric decode");
+    return false;
+  }
+  size_t outLen = 0;
+  int rc = mbedtls_base64_decode((unsigned char*)buf, cap - 1, &outLen,
+                                 (const unsigned char*)b64, b64Len);
+  if (rc == 0) {
+    buf[outLen] = '\0';
+    parseLrc(buf);
+  } else {
+    Serial.printf("kugou: base64 decode failed rc=%d\n", rc);
+  }
+  free(buf);
+  Serial.printf("kugou: %u synced lines\n", (unsigned)lyrics.size());
+  return !lyrics.empty();
+}
+
+static void fetchLyrics() {
+  lyrics.clear();
+  plainLyrics = "";
+  currentLyricIdx = -2;
+  lyricsKey = trackKeyOf(track);
+  lyricsAttempts++;
+  lyricsRetryAt = millis() + 15000;
+  if (!track.valid) return;
+
+  long dur = (long)(track.durationMs / 1000);
+  Serial.printf("lrclib query: title=%s artist=%s album=%s dur=%ld\n",
+                track.title.c_str(), track.artist.c_str(),
+                track.album.c_str(), dur);
+  // Exact signature first.
+  if (lrclibQuery("https://lrclib.net/api/get?track_name=" +
+                      urlEncode(track.title) +
+                      "&artist_name=" + urlEncode(track.artist) +
+                      "&album_name=" + urlEncode(track.album) +
+                      "&duration=" + String(dur),
+                  false)) {
+    return;
+  }
+  // Cleaned title (strip " - ..." suffixes streaming apps append,
+  // e.g. romanized titles) and first artist only.
+  String clean = track.title;
+  int dash = clean.indexOf(" - ");
+  if (dash > 0) clean = clean.substring(0, dash);
+  String artist = track.artist;
+  for (const char* sep : {",", "/", "&"}) {
+    int at = artist.indexOf(sep);
+    if (at > 0) artist = artist.substring(0, at);
+  }
+  artist.trim();
+  // Without album: album name mismatches are the usual 404 cause.
+  if (lrclibQuery("https://lrclib.net/api/get?track_name=" +
+                      urlEncode(clean) +
+                      "&artist_name=" + urlEncode(artist) +
+                      "&duration=" + String(dur),
+                  false)) {
+    return;
+  }
+  if (lrclibQuery("https://lrclib.net/api/search?track_name=" +
+                      urlEncode(clean) +
+                      "&artist_name=" + urlEncode(artist),
+                  true)) {
+    return;
+  }
+  if (lrclibQuery("https://lrclib.net/api/search?q=" + urlEncode(clean),
+                  true)) {
+    return;
+  }
+  // LRCLIB missed: fall back to NetEase, then Kugou (synced only).
+  if (netEaseLyrics(clean, artist)) return;
+  kugouLyrics(clean, artist);
+}
+
+// Poll media_control /api/state and update the track state.
+// The body is streamed through HttpBodyStream: a filter keeps the
+// huge base64 artwork field out of the JSON document, and nothing
+// holds the whole body at once.
+static void pollMusic() {
+  lastPollAt = millis();
+  uint32_t pollStart = millis();
+  auto fail = [](const String& why) {
+    track.reachable = false;
+    track.lastError = why;
+    pollFailStreak++;
+    Serial.printf("media_control poll failed (%d): %s\n", pollFailStreak,
+                  why.c_str());
+  };
+  if (WiFi.status() != WL_CONNECTED) {
+    fail("WiFi 未連線");
+    return;
+  }
+  HTTPClient http;
+  http.setTimeout(8000);
+  http.setReuse(false);
+  static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
+  http.collectHeaders(kHeaders, 2);
+  // artwork=0 asks media_control to omit the base64 cover (the bulk
+  // of the response; this firmware no longer displays it). Older
+  // media_control builds ignore the query and return the full body,
+  // which the streaming filter below still handles.
+  if (!http.begin(effectiveMediaUrl() + "/api/state?artwork=0")) {
+    fail("URL 無效");
+    return;
+  }
+  http.addHeader("Connection", "close");
+  if (cfg.mediaKey.length()) {
+    http.addHeader("Authorization", "Bearer " + cfg.mediaKey);
+  }
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    fail(code > 0 ? "HTTP " + String(code)
+                  : "連線失敗 (" + String(code) + ")");
+    return;
+  }
+  JsonDocument filter(&psramAllocator);
+  filter["timestampMs"] = true;
+  JsonObject fSession = filter["sessions"][0].to<JsonObject>();
+  fSession["title"] = true;
+  fSession["artist"] = true;
+  fSession["album"] = true;
+  fSession["durationMs"] = true;
+  fSession["positionMs"] = true;
+  fSession["isPlaying"] = true;
+  bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
+  HttpBodyStream body(http.getStreamPtr(), chunked, http.getSize());
+  JsonDocument doc(&psramAllocator);
+  DeserializationError err =
+      deserializeJson(doc, body, DeserializationOption::Filter(filter));
+  size_t bodyBytes = body.totalRead();
+  bool truncated = body.truncated();
+  http.end();
+  if (err != DeserializationError::Ok) {
+    fail(String("JSON 解析失敗: ") + err.c_str() + "（" +
+         String(bodyBytes) + " bytes" + (truncated ? ", truncated" : "") +
+         (chunked ? ", chunked" : "") + "）");
+    return;
+  }
+  track.reachable = true;
+  pollFailStreak = 0;
+  JsonArray sessions = doc["sessions"].as<JsonArray>();
+  JsonObject chosen;
+  for (JsonObject s : sessions) {
+    const char* t = s["title"] | "";
+    if (!t[0]) continue;  // skip placeholder sessions with no title
+    if (s["isPlaying"] | false) { chosen = s; break; }
+    if (chosen.isNull()) chosen = s;
+  }
+  if (chosen.isNull()) {
+    track.valid = false;
+    idleStreak++;
+    return;
+  }
+  idleStreak = 0;
+  track.valid = true;
+  track.title = chosen["title"] | "";
+  track.artist = chosen["artist"] | "";
+  track.album = chosen["album"] | "";
+  track.durationMs = chosen["durationMs"] | 0LL;
+  track.positionMs = chosen["positionMs"] | 0LL;
+  track.isPlaying = chosen["isPlaying"] | false;
+  track.polledAt = millis();
+  track.timestampMs = doc["timestampMs"] | 0LL;
+  if (track.timestampMs > 0) {
+    // Anchor progress to the snapshot's own timestamp, not to when
+    // the (slow, artwork-heavy) response finished arriving. The
+    // snapshot was taken somewhere between request start and now;
+    // the midpoint is the best estimate of the clock offset.
+    int64_t midpoint = (int64_t)((pollStart + track.polledAt) / 2);
+    serverOffsetMs = track.timestampMs - midpoint;
+    serverOffsetValid = true;
+  }
+  Serial.printf("poll ok: %u ms, %u bytes\n",
+                (unsigned)(track.polledAt - pollStart),
+                (unsigned)bodyBytes);
+}
+
+static int64_t interpolatedPosition() {
+  int64_t pos = track.positionMs;
+  if (track.isPlaying) {
+    if (serverOffsetValid && track.timestampMs > 0) {
+      pos += (int64_t)millis() + serverOffsetMs - track.timestampMs;
+    } else {
+      pos += (int64_t)(millis() - track.polledAt);
+    }
+  }
+  if (track.durationMs > 0 && pos > track.durationMs) pos = track.durationMs;
+  if (pos < 0) pos = 0;
+  return pos;
+}
+
+static const int TEXT_X = 8;
+static const int TEXT_W = SCREEN_W - TEXT_X - 4;
+
+// Song title marquee: single line, scrolls left when wider than the
+// text column (pause at start, smooth scroll, pause at end, loop).
+static String titleText;
+static int titleWidth = 0;
+static uint32_t titleScrollStart = 0;
+static uint32_t lastTitleDrawAt = 0;
+static int lastTitleOffset = -1;
+static const int TITLE_Y = 4;
+static const int TITLE_H = 19;
+
+static void drawTitleBand(int offset) {
+  auto& d = M5.Display;
+  d.fillRect(TEXT_X, TITLE_Y, TEXT_W, TITLE_H, TFT_BLACK);
+  d.setClipRect(TEXT_X, TITLE_Y, TEXT_W, TITLE_H);
+  d.setFont(pickFont(titleText, 16));
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.setTextDatum(top_left);
+  d.drawString(titleText, TEXT_X - offset, TITLE_Y);
+  d.clearClipRect();
+  lastTitleOffset = offset;
+  lastTitleDrawAt = millis();
+}
+
+static void titleMarqueeTick() {
+  if (titleWidth <= TEXT_W) return;  // fits: static, already drawn
+  if (millis() - lastTitleDrawAt < 40) return;
+  const int maxOff = titleWidth - TEXT_W;
+  const uint32_t kPauseMs = 800;
+  const uint32_t kSpeedPxPerSec = 35;
+  uint32_t scrollMs = (uint32_t)maxOff * 1000 / kSpeedPxPerSec;
+  uint32_t cycle = kPauseMs + scrollMs + kPauseMs;
+  uint32_t t = (millis() - titleScrollStart) % cycle;
+  int offset;
+  if (t < kPauseMs) {
+    offset = 0;
+  } else if (t < kPauseMs + scrollMs) {
+    offset = (int)((t - kPauseMs) * kSpeedPxPerSec / 1000);
+    if (offset > maxOff) offset = maxOff;
+  } else {
+    offset = maxOff;
+  }
+  if (offset != lastTitleOffset) drawTitleBand(offset);
+}
+
+static void drawMusicStatic() {
+  auto& d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  titleText = track.title.length() ? track.title : String("(無標題)");
+  d.setFont(pickFont(titleText, 16));
+  titleWidth = d.textWidth(titleText);
+  titleScrollStart = millis();
+  drawTitleBand(0);
+  drawWrapped(track.artist, TEXT_X, 42, TEXT_W, 14, 0xBDF7, 1);
+  d.drawFastHLine(TEXT_X, 62, TEXT_W, 0x4208);
+  drawBattery();
+  currentLyricIdx = -2;  // force lyric redraw
+}
+
+// Seconds until the next lyric line when in a long interlude gap
+// (>5s, including before the first line), else -1. The current line
+// gets a 4s grace period so a long held line is not replaced at once.
+static int interludeCountdown(int64_t pos, int idx) {
+  if (lyrics.empty() || idx + 1 >= (int)lyrics.size()) return -1;
+  int64_t gap = (int64_t)lyrics[idx + 1].timeMs - pos;
+  if (gap <= 5000) return -1;
+  if (idx >= 0 && pos - lyrics[idx].timeMs < 4000) return -1;
+  return (int)((gap + 999) / 1000);
+}
+
+static void drawLyrics() {
+  auto& d = M5.Display;
+  d.fillRect(TEXT_X, 66, TEXT_W, 54, TFT_BLACK);
+  int64_t pos = interpolatedPosition();
+  if (!lyrics.empty()) {
+    int idx = -1;
+    for (int i = 0; i < (int)lyrics.size(); i++) {
+      if (lyrics[i].timeMs <= pos) idx = i;
+      else break;
+    }
+    currentLyricIdx = idx;
+    String next = (idx + 1 < (int)lyrics.size()) ? lyrics[idx + 1].text : String("");
+    int countdown = interludeCountdown(pos, idx);
+    lastCountdownSec = countdown;
+    if (countdown >= 0) {
+      drawWrapped(String("間奏 ") + String(countdown) + " 秒", TEXT_X, 66, TEXT_W,
+                  16, 0xFEA0, 2);
+    } else {
+      String cur = idx >= 0 ? lyrics[idx].text : String("...");
+      drawWrapped(cur, TEXT_X, 66, TEXT_W, 16, 0xFEA0, 2);
+    }
+    if (next.length()) drawWrapped(next, TEXT_X, 106, TEXT_W, 12, 0x8410, 1);
+  } else if (plainLyrics.length()) {
+    currentLyricIdx = -1;
+    lastCountdownSec = -1;
+    drawWrapped(plainLyrics, TEXT_X, 66, TEXT_W, 12, 0xBDF7, 4);
+  } else {
+    currentLyricIdx = -1;
+    lastCountdownSec = -1;
+    drawWrapped("沒有歌詞", TEXT_X, 66, TEXT_W, 14, 0x8410, 1);
+  }
+}
+
+static void drawProgress() {
+  auto& d = M5.Display;
+  int y = SCREEN_H - 9;
+  d.fillRect(4, y, SCREEN_W - 8, 4, 0x2104);
+  if (track.durationMs > 0) {
+    int w = (int)((SCREEN_W - 8) * interpolatedPosition() / track.durationMs);
+    d.fillRect(4, y, w, 4, track.isPlaying ? 0xFEA0 : 0x8410);
+  }
+}
+
+// ------------------------------------------------------- control menu
+// Music mode BtnB opens this overlay: BtnB cycles, BtnA confirms,
+// 5s idle auto-closes. Actions POST to media_control /api/control/*.
+
+static void drawControlMenu() {
+  auto& d = M5.Display;
+  const char* labels[4] = {track.isPlaying ? "暫停" : "播放", "下一首",
+                           "上一首", "關閉"};
+  const int boxW = 132, boxH = 106;
+  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2 - 4;
+  d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
+  d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
+  d.setFont(&lgfx::fonts::efontTW_14);
+  d.setTextColor(0xBDF7, 0x2104);
+  d.setTextDatum(top_center);
+  d.drawString("媒體控制", SCREEN_W / 2, boxY + 4);
+  d.setFont(&lgfx::fonts::efontTW_16);
+  for (int i = 0; i < 4; i++) {
+    int y = boxY + 24 + i * 20;
+    if (i == controlMenuSel) {
+      d.fillRect(boxX + 4, y - 1, boxW - 8, 19, 0xFEA0);
+      d.setTextColor(TFT_BLACK, 0xFEA0);
+    } else {
+      d.setTextColor(TFT_WHITE, 0x2104);
+    }
+    d.drawString(labels[i], SCREEN_W / 2, y);
+  }
+  d.setTextDatum(top_left);
+}
+
+static void closeControlMenu() {
+  controlMenuOpen = false;
+  if (track.valid && drawnTrackKey.length() && drawnTrackKey[0] != '!') {
+    drawMusicStatic();
+    drawLyrics();
+    drawProgress();
+  } else {
+    drawnTrackKey = "";
+    musicDirty = true;  // let musicLoop repaint status/idle/error
+  }
+}
+
+static void openControlMenu() {
+  controlMenuOpen = true;
+  controlMenuSel = 0;
+  controlMenuAt = millis();
+  drawControlMenu();
+}
+
+static void sendMediaControl(const char* action) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("control %s: WiFi not connected\n", action);
+    return;
+  }
+  HTTPClient http;
+  http.setTimeout(3000);
+  http.setReuse(false);
+  if (!http.begin(effectiveMediaUrl() + "/api/control/" + action)) {
+    Serial.printf("control %s: URL invalid\n", action);
+    return;
+  }
+  http.addHeader("Connection", "close");
+  http.addHeader("Content-Type", "application/json");
+  if (cfg.mediaKey.length()) {
+    http.addHeader("Authorization", "Bearer " + cfg.mediaKey);
+  }
+  int code = http.POST("{}");
+  Serial.printf("control %s: HTTP %d\n", action, code);
+  http.end();
+}
+
+static void executeControlMenu() {
+  int sel = controlMenuSel;
+  closeControlMenu();
+  if (sel == 3) return;  // 關閉
+  const char* action = sel == 0 ? (track.isPlaying ? "pause" : "play")
+                       : sel == 1 ? "next"
+                                  : "previous";
+  if (sel == 0 && track.valid) {
+    // Optimistic flip so progress/lyrics react before the poll lands;
+    // drop the snapshot anchor so interpolation uses local time.
+    track.positionMs = interpolatedPosition();
+    track.isPlaying = !track.isPlaying;
+    track.polledAt = millis();
+    serverOffsetValid = false;
+    drawProgress();
+  }
+  sendMediaControl(action);
+  musicDirty = true;  // immediate poll on next musicLoop
+  lastPollAt = 0;
+}
+
+static void musicLoop() {
+  if (uploadActive) return;  // keep the loop free for the upload
+  if (controlMenuOpen) {
+    if (millis() - controlMenuAt >= 5000) closeControlMenu();
+    return;  // menu overlay owns the screen; poll resumes after close
+  }
+  if (apMode || WiFi.status() != WL_CONNECTED) {
+    if (musicDirty) {
+      musicDirty = false;
+      drawStatus("音樂模式需要 WiFi",
+                 apMode ? String("連上熱點 ") + AP_SSID + " 設定家裡 WiFi"
+                        : "WiFi 未連線");
+    }
+    return;
+  }
+  if (musicDirty || millis() - lastPollAt >= MUSIC_POLL_MS) {
+    bool wasDirty = musicDirty;
+    musicDirty = false;
+    pollMusic();
+    if (!track.reachable) {
+      // Anti-flash: a transient failure keeps the last good track on
+      // screen (progress/lyrics keep interpolating below). Only
+      // sustained failure, or having nothing to show, switches to
+      // the error screen.
+      bool haveTrack = track.valid && drawnTrackKey.length() &&
+                       drawnTrackKey[0] != '!';
+      if (!haveTrack || pollFailStreak >= 3) {
+        String errKey = "!unreachable" + track.lastError;
+        if (wasDirty || drawnTrackKey != errKey) {
+          drawnTrackKey = errKey;
+          drawStatus("連不到 media_control",
+                     effectiveMediaUrl() + "\n" + track.lastError + "\n裝置 IP " +
+                         WiFi.localIP().toString() + "（" + WiFi.SSID() + "）");
+        }
+        return;
+      }
+    } else if (!track.valid) {
+      // Successful poll but nothing playing. Require two in a row
+      // before leaving a track screen, in case sessions flicker.
+      bool haveTrack = drawnTrackKey.length() && drawnTrackKey[0] != '!';
+      if (!haveTrack || idleStreak >= 2) {
+        if (wasDirty || drawnTrackKey != "!idle") {
+          drawnTrackKey = "!idle";
+          drawStatus("現在沒有播放", "在手機上放首歌吧");
+        }
+        return;
+      }
+    } else {
+      String key = trackKeyOf(track);
+      if (key != drawnTrackKey) {
+        drawnTrackKey = key;
+        drawMusicStatic();
+        drawProgress();
+        if (key != lyricsKey) {
+          lyricsAttempts = 0;
+          fetchLyrics();
+        }
+        drawLyrics();
+      }
+    }
+  }
+  if (!track.valid) return;
+  // Retry lyrics a few times if the first fetch came back empty
+  // (transient network failure should not mean no lyrics all song).
+  if (lyrics.empty() && plainLyrics.length() == 0 &&
+      lyricsAttempts > 0 && lyricsAttempts < 3 &&
+      millis() >= lyricsRetryAt && trackKeyOf(track) == lyricsKey) {
+    fetchLyrics();
+    drawLyrics();
+  }
+  // Lyric line changes and progress run on local interpolation.
+  int64_t pos = interpolatedPosition();
+  int idx = -1;
+  for (int i = 0; i < (int)lyrics.size(); i++) {
+    if (lyrics[i].timeMs <= pos) idx = i;
+    else break;
+  }
+  if (idx != currentLyricIdx ||
+      interludeCountdown(pos, idx) != lastCountdownSec) {
+    drawLyrics();
+  }
+  if (drawnTrackKey.length() && drawnTrackKey[0] != '!') titleMarqueeTick();
+  if (millis() - lastProgressAt >= 500) {
+    lastProgressAt = millis();
+    drawProgress();
+  }
+}
+
+// ---------------------------------------------------------------- web UI
+
+static String htmlEscape(const String& s) {
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+// Keep only a safe basename for uploads.
+static String sanitizeFilename(String name) {
+  int slash = max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+  if (slash >= 0) name = name.substring(slash + 1);
+  String out;
+  for (size_t i = 0; i < name.length(); i++) {
+    char c = name[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+      out += c;
+    } else {
+      out += '_';
+    }
+  }
+  return out;
+}
+
+// HTTP Basic Auth for the whole WebUI when a password is set
+// (username "admin"). Empty password = no auth, so a fresh device
+// can never lock its owner out.
+static bool requireAuth() {
+  if (cfg.webPassword.isEmpty()) return true;
+  if (server.authenticate("admin", cfg.webPassword.c_str())) return true;
+  server.requestAuthentication(BASIC_AUTH, "Aiixi-clip");
+  return false;
+}
+
+static void handleRoot() {
+  if (!requireAuth()) return;
+  refreshMediaList();
+  String html;
+  html.reserve(4096);
+  html += "<!DOCTYPE html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">"
+          "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+          "<title>Aiixi-clip 設定</title><style>"
+          "body{font-family:sans-serif;max-width:560px;margin:24px auto;padding:0 16px}"
+          "label{display:block;margin:12px 0 4px}input,select{width:100%;padding:8px;box-sizing:border-box}"
+          "fieldset{margin:16px 0;border:1px solid #ccc}"
+          "button{margin-top:16px;padding:10px 20px}li{margin:6px 0}"
+          ".pw{display:flex;gap:8px}.pw input{flex:1}"
+          ".pw button{margin-top:0;padding:8px 12px;white-space:nowrap}"
+          "</style></head><body>";
+  html += "<h1>Aiixi-clip 設定</h1>";
+  html += "<p>目前模式：" + String(cfg.mode == 1 ? "音樂" : "GIF / 照片") +
+          "（BtnA 短按切換）</p>";
+  html += "<form method=\"POST\" action=\"/save\">";
+  html += "<p>WiFi 最多 5 組，依順序嘗試連線，SSID 留空表示不用該組。"
+          "類型選「手機熱點」時，media_control 改連手機本身（熱點 gateway）；"
+          "選「一般」時用下方 media_control 位址。熱點需支援 2.4GHz。</p>";
+  for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+    String n = String(i);
+    html += "<fieldset><legend>WiFi #" + String(i + 1) + "</legend>";
+    html += "<label>名稱 (SSID)</label><input name=\"ssid_" + n +
+            "\" value=\"" + htmlEscape(cfg.wifi[i].ssid) + "\">";
+    html += "<label>密碼</label><div class=\"pw\"><input name=\"pass_" + n +
+            "\" type=\"password\" value=\"" +
+            htmlEscape(cfg.wifi[i].pass) +
+            "\"><button type=\"button\" onclick=\"togglePw(this)\">顯示</button></div>";
+    html += "<label>類型</label><select name=\"type_" + n + "\">";
+    html += String("<option value=\"0\"") +
+            (cfg.wifi[i].hotspot ? "" : " selected") + ">一般（家裡等）</option>";
+    html += String("<option value=\"1\"") +
+            (cfg.wifi[i].hotspot ? " selected" : "") + ">手機熱點</option>";
+    html += "</select></fieldset>";
+  }
+  html += "<label>media_control 位址</label><input name=\"media_url\" value=\"" + htmlEscape(cfg.mediaUrl) + "\">";
+  html += "<label>media_control 金鑰（選填）</label><div class=\"pw\">"
+          "<input name=\"media_key\" type=\"password\" value=\"" +
+          htmlEscape(cfg.mediaKey) +
+          "\"><button type=\"button\" onclick=\"togglePw(this)\">顯示</button></div>";
+  html += "<label>亮度 (10-255)</label><input name=\"brightness\" type=\"number\" min=\"10\" max=\"255\" value=\"" + String(cfg.brightness) + "\">";
+  html += "<label>螢幕方向</label><select name=\"rotation\">";
+  html += String("<option value=\"1\"") +
+          (cfg.rotation == 3 ? "" : " selected") + ">正常</option>";
+  html += String("<option value=\"3\"") +
+          (cfg.rotation == 3 ? " selected" : "") + ">翻轉 180°</option>";
+  html += "</select>";
+  html += "<label>WebUI 密碼（留空 = 不設密碼；帳號固定 admin）</label>"
+          "<div class=\"pw\"><input name=\"web_pass\" type=\"password\" value=\"" +
+          htmlEscape(cfg.webPassword) +
+          "\"><button type=\"button\" onclick=\"togglePw(this)\">顯示</button></div>";
+  html += "<button type=\"submit\">儲存並重新開機</button></form>";
+  html += "<h2>上傳 GIF / 照片</h2>"
+          "<form id=\"upform\" method=\"POST\" action=\"/upload\" enctype=\"multipart/form-data\">"
+          "<input type=\"file\" name=\"file\" accept=\".gif,.jpg,.jpeg\">"
+          "<button type=\"submit\">上傳</button></form>"
+          "<progress id=\"upbar\" value=\"0\" max=\"100\" style=\"width:100%;display:none\"></progress>"
+          "<p id=\"upmsg\"></p>"
+          "<script>"
+          "function togglePw(btn){var inp=btn.previousElementSibling;"
+          "var show=inp.type=='password';inp.type=show?'text':'password';"
+          "btn.textContent=show?'隱藏':'顯示';}"
+          "document.getElementById('upform').addEventListener('submit',function(e){"
+          "e.preventDefault();var f=e.target.querySelector('input[type=file]');"
+          "if(!f.files.length)return;"
+          "var bar=document.getElementById('upbar'),msg=document.getElementById('upmsg');"
+          "bar.style.display='block';bar.value=0;msg.textContent='上傳中…';"
+          "var xhr=new XMLHttpRequest();xhr.open('POST','/upload');"
+          "xhr.upload.onprogress=function(ev){if(ev.lengthComputable){"
+          "var pct=Math.round(ev.loaded*100/ev.total);bar.value=pct;"
+          "msg.textContent='上傳中… '+pct+'%';}};"
+          "xhr.onload=function(){msg.textContent=xhr.status==200?'上傳完成，重新整理中…':'上傳失敗 ('+xhr.status+')';"
+          "if(xhr.status==200)setTimeout(function(){location.reload();},800);};"
+          "xhr.onerror=function(){msg.textContent='上傳失敗，連線中斷';};"
+          "xhr.send(new FormData(e.target));});"
+          "</script>";
+  html += "<h2>媒體檔案</h2><ul>";
+  if (mediaFiles.empty()) html += "<li>（沒有檔案）</li>";
+  for (auto& name : mediaFiles) {
+    html += "<li>" + htmlEscape(name) +
+            " <a href=\"/delete?name=" + urlEncode(name) + "\">刪除</a></li>";
+  }
+  html += "</ul>";
+  html += "<p>LittleFS 已用 " + String(LittleFS.usedBytes() / 1024) + " / " +
+          String(LittleFS.totalBytes() / 1024) + " KB</p>";
+  html += "</body></html>";
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
+static void handleSave() {
+  if (!requireAuth()) return;
+  for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+    String n = String(i);
+    cfg.wifi[i].ssid = server.arg("ssid_" + n);
+    cfg.wifi[i].pass = server.arg("pass_" + n);
+    cfg.wifi[i].hotspot = server.arg("type_" + n) == "1";
+  }
+  cfg.webPassword = server.arg("web_pass");
+  cfg.mediaUrl = server.arg("media_url");
+  while (cfg.mediaUrl.endsWith("/")) cfg.mediaUrl.remove(cfg.mediaUrl.length() - 1);
+  cfg.mediaKey = server.arg("media_key");
+  int b = server.arg("brightness").toInt();
+  if (b >= 10 && b <= 255) cfg.brightness = b;
+  cfg.rotation = server.arg("rotation") == "3" ? 3 : 1;
+  saveConfig();
+  server.send(200, "text/html; charset=utf-8",
+              "<meta charset=\"utf-8\"><p>已儲存，重新開機中…</p>");
+  delay(500);
+  ESP.restart();
+}
+
+static File uploadFile;
+static String uploadName;
+static uint32_t uploadShownAt = 0;
+static bool uploadRejected = false;
+static void handleUploadData() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    uploadRejected = !cfg.webPassword.isEmpty() &&
+                     !server.authenticate("admin", cfg.webPassword.c_str());
+    if (uploadRejected) return;
+    uploadActive = true;
+    closeGif();
+    uploadName = sanitizeFilename(up.filename);
+    if (uploadName.length() &&
+        (hasExt(uploadName, ".gif") || hasExt(uploadName, ".jpg") ||
+         hasExt(uploadName, ".jpeg"))) {
+      uploadFile = LittleFS.open(String(MEDIA_DIR) + "/" + uploadName, "w");
+    }
+    drawStatus("上傳中…", uploadName);
+    uploadShownAt = millis();
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (uploadRejected) return;
+    if (uploadFile) uploadFile.write(up.buf, up.currentSize);
+    if (millis() - uploadShownAt > 500) {
+      uploadShownAt = millis();
+      drawStatus("上傳中…",
+                 uploadName + "\n" + String(up.totalSize / 1024) + " KB");
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (uploadRejected) return;
+    if (uploadFile) uploadFile.close();
+    uploadActive = false;
+    mediaDirty = true;
+    musicDirty = true;
+    drawStatus("上傳完成", uploadName);
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (uploadRejected) return;
+    if (uploadFile) uploadFile.close();
+    if (uploadName.length()) {
+      LittleFS.remove(String(MEDIA_DIR) + "/" + uploadName);
+    }
+    uploadActive = false;
+    mediaDirty = true;
+    musicDirty = true;
+  }
+}
+
+static void handleDelete() {
+  if (!requireAuth()) return;
+  String name = sanitizeFilename(server.arg("name"));
+  if (name.length()) LittleFS.remove(String(MEDIA_DIR) + "/" + name);
+  mediaDirty = true;
+  server.sendHeader("Location", "/");
+  server.send(303, "text/plain", "");
+}
+
+static void startWebServer() {
+  if (serverStarted) return;
+  serverStarted = true;
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/upload", HTTP_POST,
+            []() {
+              if (!requireAuth()) return;
+              server.send(200, "text/plain", "ok");
+            },
+            handleUploadData);
+  server.on("/delete", HTTP_GET, handleDelete);
+  server.onNotFound([]() {
+    if (!requireAuth()) return;
+    server.sendHeader("Location", "/");
+    server.send(302, "text/plain", "");
+  });
+  server.begin();
+}
+
+// ---------------------------------------------------------------- network
+
+// mDNS: reachable as aiixi-clip.local on the LAN / hotspot.
+static void startMdns() {
+  MDNS.end();
+  if (MDNS.begin("aiixi-clip")) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.println("mdns: aiixi-clip.local");
+  } else {
+    Serial.println("mdns: begin failed");
+  }
+}
+
+static bool tryConnectProfile(int profile, uint32_t timeoutMs) {
+  if (profile < 0 || profile >= MAX_WIFI_PROFILES) return false;
+  const String& ssid = cfg.wifi[profile].ssid;
+  const String& pass = cfg.wifi[profile].pass;
+  if (ssid.isEmpty()) return false;
+  Serial.printf("wifi: trying profile %d (%s)\n", profile, ssid.c_str());
+  WiFi.disconnect();
+  WiFi.setHostname("aiixi-clip");
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
+    delay(250);
+  }
+  if (WiFi.status() != WL_CONNECTED) return false;
+  connectedProfile = profile;
+  Serial.printf("wifi: connected profile %d (%s), IP %s, media %s\n",
+                profile, WiFi.SSID().c_str(),
+                WiFi.localIP().toString().c_str(),
+                effectiveMediaUrl().c_str());
+  startMdns();
+  return true;
+}
+
+static bool connectSta() {
+  bool any = false;
+  for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+    if (cfg.wifi[i].ssid.length()) any = true;
+  }
+  if (!any) return false;
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(true);  // modem sleep: poll payload is tiny now (artwork=0)
+  for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+    if (tryConnectProfile(i, 15000)) return true;
+  }
+  connectedProfile = -1;
+  return false;
+}
+
+// Runtime reconnect: if WiFi drops (left home, hotspot toggled),
+// cycle through the configured profiles without blocking the loop.
+static void wifiReconnectLoop() {
+  if (apMode) return;
+  static uint32_t lastAttemptAt = 0;
+  static int nextProfile = 0;
+  if (WiFi.status() == WL_CONNECTED) {
+    // Keep connectedProfile in sync (e.g. ESP32 auto-reconnected).
+    int profile = -1;
+    for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+      if (cfg.wifi[i].ssid.length() && WiFi.SSID() == cfg.wifi[i].ssid) {
+        profile = i;
+        break;
+      }
+    }
+    if (profile != connectedProfile) {
+      connectedProfile = profile;
+      Serial.printf("wifi: connected profile %d (%s), IP %s, media %s\n",
+                    profile, WiFi.SSID().c_str(),
+                    WiFi.localIP().toString().c_str(),
+                    effectiveMediaUrl().c_str());
+      musicDirty = true;
+      startMdns();
+    }
+    return;
+  }
+  if (millis() - lastAttemptAt < 15000) return;
+  // Advance to the next non-empty profile.
+  int profile = -1;
+  for (int k = 0; k < MAX_WIFI_PROFILES; k++) {
+    int cand = (nextProfile + k) % MAX_WIFI_PROFILES;
+    if (cfg.wifi[cand].ssid.length()) { profile = cand; break; }
+  }
+  if (profile < 0) return;
+  lastAttemptAt = millis();
+  nextProfile = (profile + 1) % MAX_WIFI_PROFILES;
+  const String& ssid = cfg.wifi[profile].ssid;
+  const String& pass = cfg.wifi[profile].pass;
+  Serial.printf("wifi: reconnect trying profile %d (%s)\n", profile,
+                ssid.c_str());
+  WiFi.disconnect();
+  WiFi.setHostname("aiixi-clip");
+  WiFi.begin(ssid.c_str(), pass.c_str());
+}
+
+static void startAp() {
+  apMode = true;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+}
+
+// --------------------------------------------------------- WiFi menu
+// BtnA long press opens this overlay in either mode: BtnB cycles,
+// BtnA confirms, 5s idle auto-closes. Lists configured profiles.
+
+static bool wifiMenuOpen = false;
+static int wifiMenuSel = 0;        // index into wifiMenuItems
+static int wifiMenuItems[MAX_WIFI_PROFILES + 1];  // profile idx, -1 = close
+static int wifiMenuCount = 0;
+static uint32_t wifiMenuAt = 0;
+
+static String truncateToWidth(const String& text, int maxWidth) {
+  auto& d = M5.Display;
+  if (d.textWidth(text) <= maxWidth) return text;
+  String out = text;
+  while (out.length() && d.textWidth(out + "…") > maxWidth) {
+    // Drop the last UTF-8 character.
+    size_t i = out.length() - 1;
+    while (i > 0 && ((uint8_t)out[i] & 0xC0) == 0x80) i--;
+    out.remove(i);
+  }
+  return out + "…";
+}
+
+static void drawWifiMenu() {
+  auto& d = M5.Display;
+  const int boxW = 216;
+  const int boxH = 26 + wifiMenuCount * 18 + 4;
+  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
+  d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
+  d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
+  d.setFont(&lgfx::fonts::efontTW_14);
+  d.setTextColor(0xBDF7, 0x2104);
+  d.setTextDatum(top_center);
+  d.drawString("WiFi 選擇", SCREEN_W / 2, boxY + 4);
+  d.setTextDatum(top_left);
+  for (int i = 0; i < wifiMenuCount; i++) {
+    int profile = wifiMenuItems[i];
+    String label;
+    if (profile < 0) {
+      label = "關閉";
+    } else {
+      label = cfg.wifi[profile].ssid;
+      if (cfg.wifi[profile].hotspot) label += "（熱點）";
+      if (profile == connectedProfile &&
+          WiFi.status() == WL_CONNECTED) {
+        label += " ●";
+      }
+    }
+    int y = boxY + 24 + i * 18;
+    d.setFont(pickFont(label, 14));
+    label = truncateToWidth(label, boxW - 16);
+    if (i == wifiMenuSel) {
+      d.fillRect(boxX + 4, y - 1, boxW - 8, 17, 0xFEA0);
+      d.setTextColor(TFT_BLACK, 0xFEA0);
+    } else {
+      d.setTextColor(TFT_WHITE, 0x2104);
+    }
+    d.drawString(label, boxX + 8, y);
+  }
+}
+
+static void closeWifiMenu() {
+  wifiMenuOpen = false;
+  mediaDirty = true;
+  musicDirty = true;
+  drawnTrackKey = "";
+}
+
+static void openWifiMenu() {
+  wifiMenuCount = 0;
+  for (int i = 0; i < MAX_WIFI_PROFILES; i++) {
+    if (cfg.wifi[i].ssid.length()) wifiMenuItems[wifiMenuCount++] = i;
+  }
+  wifiMenuItems[wifiMenuCount++] = -1;  // 關閉
+  wifiMenuSel = 0;
+  for (int i = 0; i < wifiMenuCount; i++) {
+    if (wifiMenuItems[i] == connectedProfile) wifiMenuSel = i;
+  }
+  wifiMenuOpen = true;
+  wifiMenuAt = millis();
+  drawWifiMenu();
+}
+
+static void executeWifiMenu() {
+  int profile = wifiMenuItems[wifiMenuSel];
+  wifiMenuOpen = false;
+  if (profile < 0 ||
+      (profile == connectedProfile && WiFi.status() == WL_CONNECTED)) {
+    closeWifiMenu();
+    return;
+  }
+  int previous = connectedProfile;
+  bool wasAp = apMode;
+  drawStatus("WiFi 連線中…", cfg.wifi[profile].ssid);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(true);
+  if (tryConnectProfile(profile, 15000)) {
+    apMode = false;
+    drawStatus("已連線", cfg.wifi[profile].ssid + "\n" +
+                             WiFi.localIP().toString());
+    delay(800);
+  } else {
+    drawStatus("連線失敗", cfg.wifi[profile].ssid);
+    delay(800);
+    if (wasAp) {
+      startAp();
+      drawStatus("設定模式",
+                 String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
+      mediaDirty = true;
+      musicDirty = true;
+      return;
+    }
+    if (previous >= 0 && previous != profile) {
+      drawStatus("WiFi 連線中…", cfg.wifi[previous].ssid);
+      if (!tryConnectProfile(previous, 15000)) connectedProfile = -1;
+    } else {
+      connectedProfile = -1;  // reconnect loop keeps cycling
+    }
+  }
+  closeWifiMenu();
+}
+
+// ---------------------------------------------------------------- main
+
+void setup() {
+  auto m5cfg = M5.config();
+  M5.begin(m5cfg);
+  Serial.begin(115200);
+
+  loadConfig();
+  M5.Display.setRotation(cfg.rotation);  // landscape 240x135, maybe flipped
+  M5.Display.setBrightness(cfg.brightness);
+
+  if (!LittleFS.begin(true)) {
+    drawStatus("LittleFS 掛載失敗", "請重新刷韌體");
+  }
+  if (!LittleFS.exists(MEDIA_DIR)) LittleFS.mkdir(MEDIA_DIR);
+
+  M5.update();
+  bool forceAp = M5.BtnB.isPressed();
+
+  drawStatus("Aiixi-clip", forceAp ? "設定模式" : "連線中…");
+  if (forceAp || !connectSta()) {
+    startAp();
+    drawStatus("設定模式",
+               String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
+  }
+  startWebServer();
+  mediaDirty = true;
+  musicDirty = true;
+}
+
+// BtnB long press: flip the screen 180 degrees so the device can be
+// clipped either way up. Layout coords stay 240x135; the display
+// rotation handles the mapping. Force a full redraw of both modes.
+static void toggleRotation() {
+  cfg.rotation = cfg.rotation == 3 ? 1 : 3;
+  saveRotation();
+  M5.Display.setRotation(cfg.rotation);
+  M5.Display.fillScreen(TFT_BLACK);
+  wifiMenuOpen = false;
+  controlMenuOpen = false;
+  closeGif();
+  mediaDirty = true;
+  musicDirty = true;
+  drawnTrackKey = "";
+  if (apMode) {
+    drawStatus("設定模式",
+               String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
+  }
+  Serial.printf("display: rotation %u\n", cfg.rotation);
+}
+
+void loop() {
+  M5.update();
+  server.handleClient();
+  wifiReconnectLoop();
+
+  if (M5.BtnB.wasHold()) {
+    toggleRotation();
+  } else if (wifiMenuOpen) {
+    if (millis() - wifiMenuAt >= 5000) {
+      closeWifiMenu();
+    } else if (M5.BtnB.wasClicked()) {
+      wifiMenuSel = (wifiMenuSel + 1) % wifiMenuCount;
+      wifiMenuAt = millis();
+      drawWifiMenu();
+    } else if (M5.BtnA.wasClicked()) {
+      executeWifiMenu();
+    }
+  } else if (controlMenuOpen) {
+    if (M5.BtnB.wasClicked()) {
+      controlMenuSel = (controlMenuSel + 1) % 4;
+      controlMenuAt = millis();
+      drawControlMenu();
+    } else if (M5.BtnA.wasClicked()) {
+      executeControlMenu();
+    }
+  } else if (M5.BtnA.wasHold()) {
+    openWifiMenu();
+  } else if (M5.BtnA.wasClicked()) {
+    cfg.mode = cfg.mode == 1 ? 0 : 1;
+    saveMode();
+    closeGif();
+    mediaDirty = true;
+    musicDirty = true;
+    drawnTrackKey = "";
+  } else if (M5.BtnB.wasClicked()) {
+    if (cfg.mode == 0) mediaNext();
+    else openControlMenu();
+  }
+
+  if (!wifiMenuOpen) {
+    if (cfg.mode == 0) mediaLoop();
+    else musicLoop();
+  }
+  delay(5);
+}

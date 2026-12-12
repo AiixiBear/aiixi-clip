@@ -1,0 +1,13 @@
+# Aiixi-clip partition table, 8MB Flash (M5StickC Plus2 only)
+# Single app slot: the CJK efonts (efontTW + efontJA) alone take
+# about 2.7MB, so two OTA slots of 1.875MB cannot hold this
+# firmware. One 4.1875MB app slot leaves about 3.7MB for LittleFS
+# media storage. Updates are over USB. The LittleFS partition keeps
+# the "spiffs" subtype, which is what the Arduino LittleFS library
+# mounts.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x430000,
+spiffs,   data, spiffs,  0x440000,0x3B0000,
+coredump, data, coredump,0x7F0000,0x10000,
