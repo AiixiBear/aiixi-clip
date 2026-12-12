@@ -182,7 +182,8 @@ static size_t utf8Len(const String& s, size_t i) {
 
 // Draw text wrapped to maxWidth, at most maxLines lines.
 static void drawWrapped(const String& text, int x, int y, int maxWidth,
-                        int fontSize, uint16_t color, int maxLines) {
+                        int fontSize, uint16_t color, int maxLines,
+                        bool centered = false) {
   auto& d = M5.Display;
   d.setFont(pickFont(text, fontSize));
   d.setTextColor(color, TFT_BLACK);
@@ -204,11 +205,39 @@ static void drawWrapped(const String& text, int x, int y, int maxWidth,
     }
     String part = text.substring(start, lastFit);
     part.trim();
-    d.drawString(part, x, y + line * lineH);
+    int drawX = centered ? x + (maxWidth - d.textWidth(part)) / 2 : x;
+    d.drawString(part, drawX, y + line * lineH);
     start = lastFit;
     if (start < text.length() && text[start] == '\n') start++;
     while (start < text.length() && text[start] == ' ') start++;
   }
+}
+
+// How many wrapped lines drawWrapped would produce (capped).
+static int countWrappedLines(const String& text, int maxWidth, int fontSize,
+                             int maxLines) {
+  auto& d = M5.Display;
+  d.setFont(pickFont(text, fontSize));
+  int lines = 0;
+  size_t start = 0;
+  while (start < text.length() && lines < maxLines) {
+    size_t end = start;
+    size_t lastFit = start;
+    while (end < text.length()) {
+      if (text[end] == '\n') break;
+      size_t next = end + utf8Len(text, end);
+      if (d.textWidth(text.substring(start, next)) > maxWidth) break;
+      end = next;
+      lastFit = end;
+    }
+    if (lastFit == start && end < text.length())
+      lastFit = start + utf8Len(text, start);
+    lines++;
+    start = lastFit;
+    if (start < text.length() && text[start] == '\n') start++;
+    while (start < text.length() && text[start] == ' ') start++;
+  }
+  return lines > 0 ? lines : 1;
 }
 
 static void drawBattery() {
@@ -253,6 +282,13 @@ static bool gifPrevValid = false;
 static int gifPrevX = 0, gifPrevY = 0, gifPrevW = 0, gifPrevH = 0;
 static uint8_t gifPrevDisposal = 0;
 static uint16_t gifPrevBg = 0;
+// Cached dst-column -> src-index map for the current frame rect.
+// Recomputing it per pixel with 64-bit division was a major decode
+// cost on large GIFs and dragged the frame rate below nominal.
+static int16_t gifColMap[SCREEN_W];
+static int gifColMapX = -1, gifColMapW = -1;
+static uint32_t gifStatFrames = 0, gifStatDelayMs = 0;
+static uint32_t gifStatFirstAt = 0, gifStatLastAt = 0;
 
 static bool hasExt(const String& name, const char* ext) {
   String n = name;
@@ -352,13 +388,20 @@ static void gifDrawCb(GIFDRAW* pDraw) {
   int dstX0 = gifDstX + (int)((int64_t)pDraw->iX * gifDstW / gifSrcW);
   int dstX1 = gifDstX + (int)((int64_t)(pDraw->iX + pDraw->iWidth) * gifDstW / gifSrcW);
   if (dstX1 <= dstX0) dstX1 = dstX0 + 1;
-  for (int y = max(dstY0, 0); y < min(dstY1, SCREEN_H); y++) {
-    uint16_t* row = gifCanvas + y * SCREEN_W;
-    for (int dx = max(dstX0, 0); dx < min(dstX1, SCREEN_W); dx++) {
+  if (gifColMapX != pDraw->iX || gifColMapW != pDraw->iWidth) {
+    gifColMapX = pDraw->iX;
+    gifColMapW = pDraw->iWidth;
+    for (int dx = 0; dx < SCREEN_W; dx++) {
       int sx = (int)((int64_t)(dx - gifDstX) * gifSrcW / gifDstW) - pDraw->iX;
       if (sx < 0) sx = 0;
       if (sx >= pDraw->iWidth) sx = pDraw->iWidth - 1;
-      uint8_t idx = pDraw->pPixels[sx];
+      gifColMap[dx] = (int16_t)sx;
+    }
+  }
+  for (int y = max(dstY0, 0); y < min(dstY1, SCREEN_H); y++) {
+    uint16_t* row = gifCanvas + y * SCREEN_W;
+    for (int dx = max(dstX0, 0); dx < min(dstX1, SCREEN_W); dx++) {
+      uint8_t idx = pDraw->pPixels[gifColMap[dx]];
       if (pDraw->ucHasTransparency && idx == pDraw->ucTransparent) continue;
       row[dx] = pDraw->pPalette[idx];
     }
@@ -436,6 +479,11 @@ static void showMediaFile() {
       gifDstY = (SCREEN_H - gifDstH) / 2;
       gifNextFrameAt = 0;
       gifEnded = false;
+      gifColMapX = -1;
+      gifStatFrames = 0;
+      gifStatDelayMs = 0;
+      gifStatFirstAt = 0;
+      gifStatLastAt = 0;
       Serial.printf("gif: %s %dx%d -> %dx%d\n", name.c_str(), gifSrcW,
                     gifSrcH, gifDstW, gifDstH);
     } else {
@@ -478,11 +526,28 @@ static void mediaLoop() {
     refreshMediaList();
     showMediaFile();
   }
-  if (gifOpen && millis() >= gifNextFrameAt) {
+  if (gifOpen && (int32_t)(millis() - gifNextFrameAt) >= 0) {
     if (gifEnded) {  // last frame had its delay: reopen to loop
+      if (gifStatFrames > 0) {
+        Serial.printf(
+            "gif: loop %u frames, avg delay %u ms, avg period %u ms\n",
+            (unsigned)gifStatFrames,
+            (unsigned)(gifStatDelayMs / gifStatFrames),
+            gifStatFrames > 1
+                ? (unsigned)((gifStatLastAt - gifStatFirstAt) /
+                             (gifStatFrames - 1))
+                : 0);
+      }
       showMediaFile();
       return;
     }
+    // Absolute timeline: this frame was due at gifNextFrameAt, so
+    // decode+push time counts toward the delay instead of being
+    // added after it (that made playback slower than the file).
+    uint32_t frameStart = millis();
+    uint32_t dueAt = gifNextFrameAt ? gifNextFrameAt : frameStart;
+    if (gifStatFirstAt == 0) gifStatFirstAt = frameStart;
+    gifStatLastAt = frameStart;
     int delayMs = 0;
     gifFrameStart = true;
     int rc = gif.playFrame(false, &delayMs);
@@ -490,9 +555,18 @@ static void mediaLoop() {
       M5.Display.pushImage(0, 0, SCREEN_W, SCREEN_H, gifCanvas);
       drawBattery();
     }
-    if (delayMs < 20) delayMs = 20;
-    if (delayMs > 1000) delayMs = 1000;
-    gifNextFrameAt = millis() + delayMs;
+    // AnimatedGIF returns ms (centiseconds x10, 0 already -> 100).
+    // Match browsers: 0/1cs delays display as 100ms. No upper clamp:
+    // slideshow GIFs legitimately hold frames for seconds.
+    if (delayMs <= 10) delayMs = 100;
+    uint32_t nextAt = dueAt + (uint32_t)delayMs;
+    uint32_t now = millis();
+    if ((int32_t)(now - nextAt) > delayMs) {
+      nextAt = now;  // fell far behind: resync, don't burst catch-up
+    }
+    gifNextFrameAt = nextAt;
+    gifStatFrames++;
+    gifStatDelayMs += (uint32_t)delayMs;
     if (rc == 0) {
       gifEnded = true;  // hold the last frame for its delay, then loop
     } else if (rc < 0) {
@@ -548,6 +622,9 @@ static bool musicDirty = true;
 static int pollFailStreak = 0;  // consecutive failed polls
 static int idleStreak = 0;      // consecutive successful-but-idle polls
 static int lyricsAttempts = 0;
+// Music display layout: 0 normal, 1 fullscreen lyrics, 2 fullscreen
+// title. RAM only - boots back to normal.
+static int musicDisplayMode = 0;
 static bool controlMenuOpen = false;
 static int controlMenuSel = 0;
 static uint32_t controlMenuAt = 0;  // last button press in the menu
@@ -1295,7 +1372,12 @@ static void titleMarqueeTick() {
   if (offset != lastTitleOffset) drawTitleBand(offset);
 }
 
+static void drawFullscreenLyrics();
+static void drawFullscreenTitle();
+
 static void drawMusicStatic() {
+  if (musicDisplayMode == 1) { drawFullscreenLyrics(); return; }
+  if (musicDisplayMode == 2) { drawFullscreenTitle(); return; }
   auto& d = M5.Display;
   d.fillScreen(TFT_BLACK);
   titleText = track.title.length() ? track.title : String("(無標題)");
@@ -1321,6 +1403,20 @@ static int interludeCountdown(int64_t pos, int idx) {
 }
 
 static void drawLyrics() {
+  if (musicDisplayMode == 1) { drawFullscreenLyrics(); return; }
+  if (musicDisplayMode == 2) {
+    // Title screen: keep lyric tracking in sync so musicLoop does
+    // not redraw every pass, but draw nothing.
+    int64_t pos = interpolatedPosition();
+    int idx = -1;
+    for (int i = 0; i < (int)lyrics.size(); i++) {
+      if (lyrics[i].timeMs <= pos) idx = i;
+      else break;
+    }
+    currentLyricIdx = idx;
+    lastCountdownSec = -1;
+    return;
+  }
   auto& d = M5.Display;
   d.fillRect(TEXT_X, 66, TEXT_W, 54, TFT_BLACK);
   int64_t pos = interpolatedPosition();
@@ -1353,7 +1449,62 @@ static void drawLyrics() {
   }
 }
 
+// Fullscreen lyrics: current line large and centered, next line dim
+// below, interlude countdown large. Battery corner kept.
+static void drawFullscreenLyrics() {
+  auto& d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  const int x = 8, w = SCREEN_W - 16;
+  int64_t pos = interpolatedPosition();
+  if (!lyrics.empty()) {
+    int idx = -1;
+    for (int i = 0; i < (int)lyrics.size(); i++) {
+      if (lyrics[i].timeMs <= pos) idx = i;
+      else break;
+    }
+    currentLyricIdx = idx;
+    String next = (idx + 1 < (int)lyrics.size()) ? lyrics[idx + 1].text : String("");
+    int countdown = interludeCountdown(pos, idx);
+    lastCountdownSec = countdown;
+    String cur = countdown >= 0
+                     ? String("間奏 ") + String(countdown) + " 秒"
+                     : (idx >= 0 ? lyrics[idx].text : String("..."));
+    int lines = countWrappedLines(cur, w, 16, 4);
+    int y = (108 - lines * 19) / 2;
+    if (y < 6) y = 6;
+    drawWrapped(cur, x, y, w, 16, 0xFEA0, 4, true);
+    if (next.length()) drawWrapped(next, x, 112, w, 12, 0x8410, 1, true);
+  } else if (plainLyrics.length()) {
+    currentLyricIdx = -1;
+    lastCountdownSec = -1;
+    drawWrapped(plainLyrics, x, 14, w, 14, 0xBDF7, 6, true);
+  } else {
+    currentLyricIdx = -1;
+    lastCountdownSec = -1;
+    drawWrapped("沒有歌詞", x, 56, w, 16, 0x8410, 1, true);
+  }
+  drawBattery();
+}
+
+// Fullscreen title: title large wrapped centered, artist dim below.
+static void drawFullscreenTitle() {
+  auto& d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  const int x = 8, w = SCREEN_W - 16;
+  String title = track.title.length() ? track.title : String("(無標題)");
+  int lines = countWrappedLines(title, w, 16, 4);
+  int blockH = lines * 19 + (track.artist.length() ? 24 : 0);
+  int y = (SCREEN_H - blockH) / 2;
+  if (y < 6) y = 6;
+  drawWrapped(title, x, y, w, 16, TFT_WHITE, 4, true);
+  if (track.artist.length())
+    drawWrapped(track.artist, x, y + lines * 19 + 6, w, 14, 0xBDF7, 1, true);
+  drawBattery();
+  currentLyricIdx = -2;  // resync lyric tracking on next drawLyrics
+}
+
 static void drawProgress() {
+  if (musicDisplayMode != 0) return;  // fullscreen: no progress bar
   auto& d = M5.Display;
   int y = SCREEN_H - 9;
   d.fillRect(4, y, SCREEN_W - 8, 4, 0x2104);
@@ -1369,21 +1520,26 @@ static void drawProgress() {
 
 static void drawControlMenu() {
   auto& d = M5.Display;
-  const char* labels[4] = {track.isPlaying ? "暫停" : "播放", "下一首",
-                           "上一首", "關閉"};
-  const int boxW = 132, boxH = 106;
-  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2 - 4;
+  String labels[7] = {track.isPlaying ? "暫停" : "播放",
+                      "下一首",
+                      "上一首",
+                      String(musicDisplayMode == 0 ? "● " : "") + "一般顯示",
+                      String(musicDisplayMode == 1 ? "● " : "") + "全螢幕歌詞",
+                      String(musicDisplayMode == 2 ? "● " : "") + "全螢幕歌名",
+                      "關閉"};
+  const int boxW = 156, boxH = 130;
+  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
   d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
   d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
-  d.setFont(&lgfx::fonts::efontTW_14);
+  d.setFont(&lgfx::fonts::efontTW_12);
   d.setTextColor(0xBDF7, 0x2104);
   d.setTextDatum(top_center);
-  d.drawString("媒體控制", SCREEN_W / 2, boxY + 4);
-  d.setFont(&lgfx::fonts::efontTW_16);
-  for (int i = 0; i < 4; i++) {
-    int y = boxY + 24 + i * 20;
+  d.drawString("媒體控制", SCREEN_W / 2, boxY + 2);
+  d.setFont(&lgfx::fonts::efontTW_14);
+  for (int i = 0; i < 7; i++) {
+    int y = boxY + 18 + i * 16;
     if (i == controlMenuSel) {
-      d.fillRect(boxX + 4, y - 1, boxW - 8, 19, 0xFEA0);
+      d.fillRect(boxX + 4, y - 1, boxW - 8, 15, 0xFEA0);
       d.setTextColor(TFT_BLACK, 0xFEA0);
     } else {
       d.setTextColor(TFT_WHITE, 0x2104);
@@ -1396,9 +1552,13 @@ static void drawControlMenu() {
 static void closeControlMenu() {
   controlMenuOpen = false;
   if (track.valid && drawnTrackKey.length() && drawnTrackKey[0] != '!') {
-    drawMusicStatic();
-    drawLyrics();
-    drawProgress();
+    if (musicDisplayMode == 1) {
+      drawFullscreenLyrics();
+    } else {
+      drawMusicStatic();
+      drawLyrics();
+      drawProgress();
+    }
   } else {
     drawnTrackKey = "";
     musicDirty = true;  // let musicLoop repaint status/idle/error
@@ -1436,8 +1596,13 @@ static void sendMediaControl(const char* action) {
 
 static void executeControlMenu() {
   int sel = controlMenuSel;
+  if (sel >= 3 && sel <= 5) {  // display layout items
+    musicDisplayMode = sel - 3;
+    closeControlMenu();  // redraws in the new layout
+    return;
+  }
   closeControlMenu();
-  if (sel == 3) return;  // 關閉
+  if (sel == 6) return;  // 關閉
   const char* action = sel == 0 ? (track.isPlaying ? "pause" : "play")
                        : sel == 1 ? "next"
                                   : "previous";
@@ -1506,7 +1671,7 @@ static void musicLoop() {
       String key = trackKeyOf(track);
       if (key != drawnTrackKey) {
         drawnTrackKey = key;
-        drawMusicStatic();
+        if (musicDisplayMode != 1) drawMusicStatic();
         drawProgress();
         if (key != lyricsKey) {
           lyricsAttempts = 0;
@@ -1536,7 +1701,9 @@ static void musicLoop() {
       interludeCountdown(pos, idx) != lastCountdownSec) {
     drawLyrics();
   }
-  if (drawnTrackKey.length() && drawnTrackKey[0] != '!') titleMarqueeTick();
+  if (musicDisplayMode == 0 && drawnTrackKey.length() &&
+      drawnTrackKey[0] != '!')
+    titleMarqueeTick();
   if (millis() - lastProgressAt >= 500) {
     lastProgressAt = millis();
     drawProgress();
@@ -1585,6 +1752,427 @@ static bool requireAuth() {
   return false;
 }
 
+// Browser-side GIF crop/compress editor (self-contained, no CDN:
+// works on the device AP without internet).
+static const char GIF_EDITOR_JS[] = R"GIFJS(
+// ---- GIF decode (composite to full frames) ----
+function lzwDecode(minCode,data){
+  var clear=1<<minCode,eoi=clear+1,codeSize=minCode+1,dict=[],out=[];
+  function reset(){dict=[];for(var i=0;i<clear;i++)dict.push([i]);dict.push(null);dict.push(null);codeSize=minCode+1;}
+  reset();
+  var bitPos=0,prev=null;
+  function readCode(){
+    var bytePos=bitPos>>3;if(bytePos>=data.length)return -1;
+    var val=0,bits=0,pos=bitPos;
+    while(bits<codeSize){
+      var bp=pos>>3;if(bp>=data.length)return -1;
+      var take=Math.min(codeSize-bits,8-(pos&7));
+      val|=((data[bp]>>(pos&7))&((1<<take)-1))<<bits;
+      bits+=take;pos+=take;
+    }
+    bitPos+=codeSize;return val;
+  }
+  while(true){
+    var code=readCode();if(code<0||code===eoi)break;
+    if(code===clear){reset();prev=null;continue;}
+    var entry;
+    if(dict[code])entry=dict[code];
+    else if(prev)entry=prev.concat(prev[0]);
+    else break;
+    for(var i=0;i<entry.length;i++)out.push(entry[i]);
+    if(prev){dict.push(prev.concat(entry[0]));
+      if(dict.length===(1<<codeSize)&&codeSize<12)codeSize++;}
+    prev=entry;
+  }
+  return out;
+}
+function parseGif(buf){
+  var u8=new Uint8Array(buf),dv=new DataView(buf),p=0;
+  function u16(){var v=dv.getUint16(p,true);p+=2;return v;}
+  var sig=String.fromCharCode(u8[0],u8[1],u8[2]);
+  if(sig!=='GIF')throw new Error('不是 GIF 檔案');
+  p=6;var W=u16(),H=u16(),packed=u8[p++],bgIdx=u8[p++];p++;
+  var gct=null;
+  if(packed&0x80){var n=3*(1<<((packed&7)+1));gct=u8.slice(p,p+n);p+=n;}
+  var bg=[0,0,0];
+  if(gct&&bgIdx*3+2<gct.length)bg=[gct[bgIdx*3],gct[bgIdx*3+1],gct[bgIdx*3+2]];
+  var canvas=new Uint8ClampedArray(W*H*4);
+  for(var i=0;i<W*H;i++){canvas[i*4]=bg[0];canvas[i*4+1]=bg[1];canvas[i*4+2]=bg[2];canvas[i*4+3]=255;}
+  var frames=[],gce={delay:10,disposal:0,trans:-1},prev=null,saved=null;
+  function skipSub(){while(p<u8.length){var n=u8[p++];if(n===0)break;p+=n;}}
+  while(p<u8.length){
+    var id=u8[p++];
+    if(id===0x3B)break;
+    if(id===0x21){
+      var label=u8[p++];
+      if(label===0xF9){
+        p++;var gp=u8[p++],delay=u16(),trans=u8[p++];p++;
+        gce={delay:delay,disposal:(gp>>2)&7,trans:(gp&1)?trans:-1};
+      }else skipSub();
+    }else if(id===0x2C){
+      var x=u16(),y=u16(),w=u16(),h=u16(),ip=u8[p++],ct=gct;
+      if(ip&0x80){var ln=3*(1<<((ip&7)+1));ct=u8.slice(p,p+ln);p+=ln;}
+      var minCode=u8[p++],chunks=[],total=0;
+      while(p<u8.length){var n=u8[p++];if(n===0)break;chunks.push(u8.slice(p,p+n));total+=n;p+=n;}
+      var data=new Uint8Array(total),off=0;
+      chunks.forEach(function(c){data.set(c,off);off+=c.length;});
+      var idx=lzwDecode(minCode,data);
+      // disposal of previous frame
+      if(prev){
+        if(prev.disposal===2){
+          for(var yy=0;yy<prev.h;yy++)for(var xx=0;xx<prev.w;xx++){
+            var o=((prev.y+yy)*W+prev.x+xx)*4;
+            canvas[o]=bg[0];canvas[o+1]=bg[1];canvas[o+2]=bg[2];canvas[o+3]=255;}
+        }else if(prev.disposal===3&&saved)canvas.set(saved);
+      }
+      saved=(gce.disposal===3)?canvas.slice():null;
+      var interlace=!!(ip&0x40);
+      var order=[];
+      if(interlace){[0,4,2,1].forEach(function(s,gi){var step=[8,8,4,2][gi];
+        for(var r=s;r<h;r+=step)order.push(r);});}
+      else for(var r2=0;r2<h;r2++)order.push(r2);
+      for(var row=0;row<h;row++){
+        var sy=order[row];if(y+sy>=H)continue;
+        for(var col=0;col<w;col++){
+          if(x+col>=W)continue;
+          var ci=idx[row*w+col];
+          if(ci===undefined||ci===gce.trans)continue;
+          var o2=((y+sy)*W+x+col)*4;
+          canvas[o2]=ct[ci*3];canvas[o2+1]=ct[ci*3+1];canvas[o2+2]=ct[ci*3+2];canvas[o2+3]=255;
+        }
+      }
+      var dly=gce.delay<2?10:gce.delay; // match browser clamp
+      frames.push({data:canvas.slice(),delay:dly});
+      prev={x:x,y:y,w:w,h:h,disposal:gce.disposal};
+      gce={delay:10,disposal:0,trans:-1};
+    }else break;
+  }
+  if(!frames.length)throw new Error('GIF 沒有可解碼的幀');
+  return {width:W,height:H,frames:frames};
+}
+// ---- median-cut quantization ----
+function buildPalette(samples,maxColors){
+  var boxes=[samples];
+  function range(box){
+    var mn=[255,255,255],mx=[0,0,0];
+    box.forEach(function(px){for(var c=0;c<3;c++){
+      if(px[c]<mn[c])mn[c]=px[c];if(px[c]>mx[c])mx[c]=px[c];}});
+    var r=[mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2]];
+    var ch=r.indexOf(Math.max(r[0],r[1],r[2]));
+    return {ch:ch,span:r[ch]};
+  }
+  while(boxes.length<maxColors){
+    var bi=-1,br=null;
+    boxes.forEach(function(box,i){if(box.length<2)return;
+      var r=range(box);if(!br||r.span>br.span){br=r;bi=i;}});
+    if(bi<0||br.span===0)break;
+    var box=boxes.splice(bi,1)[0],ch=br.ch;
+    box.sort(function(a,b){return a[ch]-b[ch];});
+    var mid=box.length>>1;
+    boxes.push(box.slice(0,mid),box.slice(mid));
+  }
+  return boxes.map(function(box){
+    var s=[0,0,0];box.forEach(function(px){s[0]+=px[0];s[1]+=px[1];s[2]+=px[2];});
+    return [Math.round(s[0]/box.length),Math.round(s[1]/box.length),Math.round(s[2]/box.length)];
+  });
+}
+function makeMapper(palette){
+  var cache=new Map();
+  return function(r,g,b){
+    var key=((r>>3)<<10)|((g>>3)<<5)|(b>>3);
+    var hit=cache.get(key);if(hit!==undefined)return hit;
+    var best=0,bd=1e18;
+    for(var i=0;i<palette.length;i++){
+      var dr=r-palette[i][0],dg=g-palette[i][1],db=b-palette[i][2];
+      var d=dr*dr*3+dg*dg*4+db*db*2;
+      if(d<bd){bd=d;best=i;}
+    }
+    cache.set(key,best);return best;
+  };
+}
+// ---- GIF encode ----
+function lzwEncode(minCode,indices){
+  var clear=1<<minCode,eoi=clear+1,codeSize=minCode+1,next=eoi+1;
+  var dict=new Map(),out=[],cur=0,curBits=0;
+  function emit(code){
+    cur|=code<<curBits;curBits+=codeSize;
+    while(curBits>=8){out.push(cur&255);cur>>=8;curBits-=8;}
+  }
+  emit(clear);
+  var prefix=indices[0];
+  for(var i=1;i<indices.length;i++){
+    var k=indices[i],key=(prefix<<8)|k;
+    if(dict.has(key)){prefix=dict.get(key);continue;}
+    emit(prefix);
+    if(next<4096){
+      dict.set(key,next++);
+      if(next-1===(1<<codeSize)&&codeSize<12)codeSize++;
+    }else{
+      emit(clear);dict.clear();codeSize=minCode+1;next=eoi+1;
+    }
+    prefix=k;
+  }
+  emit(prefix);emit(eoi);
+  if(curBits>0)out.push(cur&255);
+  return out;
+}
+function encodeGif(width,height,frames,palette){
+  // frames: [{indices:Uint8Array,delay:cs}]
+  var palSize=2;while(palSize<palette.length)palSize*=2;
+  var bits=Math.max(1,Math.round(Math.log2(palSize)));
+  var bytes=[];
+  function push(){for(var i=0;i<arguments.length;i++)bytes.push(arguments[i]&255);}
+  function push16(v){push(v&255,(v>>8)&255);}
+  'GIF89a'.split('').forEach(function(c){push(c.charCodeAt(0));});
+  push16(width);push16(height);
+  push(0x80|(bits-1)<<4|(bits-1),0,0);
+  for(var i=0;i<palSize;i++){
+    var c=palette[i]||[0,0,0];push(c[0],c[1],c[2]);
+  }
+  // NETSCAPE2.0 loop forever
+  push(0x21,0xFF,11);
+  'NETSCAPE2.0'.split('').forEach(function(c){push(c.charCodeAt(0));});
+  push(3,1,0,0,0);
+  var minCode=Math.max(2,bits);
+  frames.forEach(function(fr){
+    push(0x21,0xF9,4,0);push16(fr.delay);push(0,0);
+    push(0x2C);push16(0);push16(0);push16(width);push16(height);push(0);
+    push(minCode);
+    var data=lzwEncode(minCode,fr.indices);
+    for(var o=0;o<data.length;o+=255){
+      var chunk=data.slice(o,o+255);push(chunk.length);
+      chunk.forEach(function(b){push(b);});
+    }
+    push(0);
+  });
+  push(0x3B);
+  return new Blob([new Uint8Array(bytes)],{type:'image/gif'});
+}
+// ---- editor UI ----
+var gifState=null; // {name,width,height,frames,crop:{x,y,w,h}}
+var $=function(id){return document.getElementById(id);};
+function uploadBlob(blob,name){
+  var bar=$('upbar'),msg=$('upmsg');
+  bar.style.display='block';bar.value=0;
+  msg.textContent='上傳中… ('+Math.round(blob.size/1024)+' KB)';
+  var fd=new FormData();fd.append('file',blob,name);
+  var xhr=new XMLHttpRequest();xhr.open('POST','/upload');
+  xhr.upload.onprogress=function(ev){if(ev.lengthComputable){
+    var pct=Math.round(ev.loaded*100/ev.total);bar.value=pct;
+    msg.textContent='上傳中… '+pct+'%';}};
+  xhr.onload=function(){msg.textContent=xhr.status==200?'上傳完成，重新整理中…':'上傳失敗 ('+xhr.status+')';
+    if(xhr.status==200)setTimeout(function(){location.reload();},800);};
+  xhr.onerror=function(){msg.textContent='上傳失敗，連線中斷';};
+  xhr.send(fd);
+}
+function togglePw(btn){var inp=btn.previousElementSibling;
+  var show=inp.type=='password';inp.type=show?'text':'password';
+  btn.textContent=show?'隱藏':'顯示';}
+$('upform').addEventListener('submit',function(e){
+  e.preventDefault();var f=$('upfile');
+  if(!f.files.length)return;
+  uploadBlob(f.files[0],f.files[0].name);
+});
+function outHeight(){
+  var w=parseInt($('outw').value,10),c=gifState.crop;
+  return Math.max(1,Math.round(w*c.h/c.w));
+}
+function refreshEditorInfo(){
+  if(!gifState)return;
+  var c=gifState.crop;
+  $('cropinfo').textContent='原圖 '+gifState.width+'×'+gifState.height+'，'+
+    gifState.frames.length+' 幀；裁切 '+Math.round(c.w)+'×'+Math.round(c.h)+
+    ' → 輸出 '+$('outw').value+'×'+outHeight();
+  var box=$('cropbox');
+  box.style.left=(c.x/gifState.width*100)+'%';
+  box.style.top=(c.y/gifState.height*100)+'%';
+  box.style.width=(c.w/gifState.width*100)+'%';
+  box.style.height=(c.h/gifState.height*100)+'%';
+}
+var previewTimer=null;
+function startPreview(){
+  stopPreview();
+  var cv=$('preview'),ctx=cv.getContext('2d');
+  var scale=Math.min(1,640/gifState.width);
+  cv.width=Math.round(gifState.width*scale);
+  cv.height=Math.round(gifState.height*scale);
+  var tmp=document.createElement('canvas');
+  tmp.width=gifState.width;tmp.height=gifState.height;
+  var tctx=tmp.getContext('2d'),i=0;
+  function draw(){
+    var fr=gifState.frames[i];
+    tctx.putImageData(new ImageData(fr.data,gifState.width,gifState.height),0,0);
+    ctx.drawImage(tmp,0,0,cv.width,cv.height);
+    previewTimer=setTimeout(function(){i=(i+1)%gifState.frames.length;draw();},
+      Math.max(20,fr.delay*10));
+  }
+  draw();
+}
+function stopPreview(){if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}}
+function defaultCrop(){
+  var W=gifState.width,H=gifState.height,ratio=240/135,w,h;
+  if(W/H>ratio){h=H;w=H*ratio;}else{w=W;h=W/ratio;}
+  gifState.crop={x:(W-w)/2,y:(H-h)/2,w:w,h:h};
+}
+$('upfile').addEventListener('change',function(){
+  var f=this.files[0];stopPreview();gifState=null;
+  $('editor').style.display='none';
+  if(!f||!/\.gif$/i.test(f.name))return;
+  $('upmsg').textContent='解碼 GIF 中…';
+  f.arrayBuffer().then(function(buf){
+    var g=parseGif(buf);
+    var px=g.width*g.height*g.frames.length;
+    if(px>120000000)throw new Error('GIF 太大（'+g.width+'×'+g.height+'×'+g.frames.length+' 幀），請改用直接上傳或先縮小');
+    gifState={name:f.name,width:g.width,height:g.height,frames:g.frames,crop:null};
+    defaultCrop();
+    $('editor').style.display='block';
+    $('upmsg').textContent='';
+    startPreview();refreshEditorInfo();
+  }).catch(function(err){
+    $('upmsg').textContent='GIF 解碼失敗：'+err.message+'（仍可直接上傳原檔）';
+  });
+});
+['outw','colors','fpscap','lockratio','dither'].forEach(function(id){
+  $(id).addEventListener('input',function(){
+    if(id==='lockratio'&&this.checked&&gifState){
+      var c=gifState.crop,ratio=240/135;
+      c.h=c.w/ratio;
+      if(c.y+c.h>gifState.height){c.h=gifState.height-c.y;c.w=c.h*ratio;}
+    }
+    refreshEditorInfo();
+  });
+});
+// crop drag: move + 4 corner handles, pointer events (mouse + touch)
+(function(){
+  var drag=null;
+  function toSrc(ev){
+    var r=$('preview').getBoundingClientRect();
+    return {x:(ev.clientX-r.left)/r.width*gifState.width,
+            y:(ev.clientY-r.top)/r.height*gifState.height};
+  }
+  function clampCrop(){
+    var c=gifState.crop,W=gifState.width,H=gifState.height;
+    c.w=Math.max(16,Math.min(c.w,W));c.h=Math.max(16,Math.min(c.h,H));
+    c.x=Math.max(0,Math.min(c.x,W-c.w));c.y=Math.max(0,Math.min(c.y,H-c.h));
+  }
+  $('cropwrap').addEventListener('pointerdown',function(ev){
+    if(!gifState)return;
+    var handle=ev.target.getAttribute('data-h');
+    drag={mode:handle||'move',start:toSrc(ev),
+          crop:{x:gifState.crop.x,y:gifState.crop.y,w:gifState.crop.w,h:gifState.crop.h}};
+    ev.preventDefault();
+  });
+  window.addEventListener('pointermove',function(ev){
+    if(!drag||!gifState)return;
+    var p=toSrc(ev),dx=p.x-drag.start.x,dy=p.y-drag.start.y;
+    var o=drag.crop,c=gifState.crop,lock=$('lockratio').checked,ratio=240/135;
+    if(drag.mode==='move'){c.x=o.x+dx;c.y=o.y+dy;}
+    else{
+      var x1=o.x,y1=o.y,x2=o.x+o.w,y2=o.y+o.h;
+      if(drag.mode.indexOf('e')>=0)x2=o.x+o.w+dx;
+      if(drag.mode.indexOf('w')>=0)x1=o.x+dx;
+      if(drag.mode.indexOf('s')>=0)y2=o.y+o.h+dy;
+      if(drag.mode.indexOf('n')>=0)y1=o.y+dy;
+      if(lock){
+        var w=Math.max(16,x2-x1),h=w/ratio;
+        if(drag.mode.indexOf('n')>=0)y1=y2-h;else y2=y1+h;
+        if(drag.mode.indexOf('w')>=0)x1=x2-w;else x2=x1+w;
+      }
+      c.x=Math.min(x1,x2);c.y=Math.min(y1,y2);
+      c.w=Math.abs(x2-x1);c.h=Math.abs(y2-y1);
+    }
+    clampCrop();refreshEditorInfo();
+  });
+  window.addEventListener('pointerup',function(){drag=null;});
+})();
+$('cropfull').addEventListener('click',function(){
+  if(!gifState)return;
+  gifState.crop={x:0,y:0,w:gifState.width,h:gifState.height};
+  $('lockratio').checked=false;refreshEditorInfo();
+});
+$('crop169').addEventListener('click',function(){
+  if(!gifState)return;
+  $('lockratio').checked=true;defaultCrop();refreshEditorInfo();
+});
+function processAndUpload(){
+  if(!gifState)return;
+  var msg=$('upmsg'),outW=parseInt($('outw').value,10),outH=outHeight();
+  var maxColors=parseInt($('colors').value,10);
+  var fpsCap=parseInt($('fpscap').value,10);
+  var dither=$('dither').checked,c=gifState.crop;
+  // fps cap: merge frames until accumulated delay reaches interval
+  var srcFrames=gifState.frames,merged=[];
+  if(fpsCap>0){
+    var minMs=1000/fpsCap,acc=0,cur=null;
+    srcFrames.forEach(function(fr){
+      if(!cur){cur={data:fr.data,delay:fr.delay};acc=fr.delay*10;return;}
+      if(acc<minMs){cur.delay+=fr.delay;acc+=fr.delay*10;}
+      else{merged.push(cur);cur={data:fr.data,delay:fr.delay};acc=fr.delay*10;}
+    });
+    if(cur)merged.push(cur);
+  }else merged=srcFrames;
+  msg.textContent='處理中… 0/'+merged.length+' 幀';
+  // scale+crop each frame to output size (chunked to keep UI alive)
+  var src=document.createElement('canvas');
+  src.width=gifState.width;src.height=gifState.height;
+  var sctx=src.getContext('2d');
+  var dst=document.createElement('canvas');dst.width=outW;dst.height=outH;
+  var dctx=dst.getContext('2d');dctx.imageSmoothingQuality='high';
+  var scaled=[],i=0;
+  function step(){
+    var end=Math.min(merged.length,i+4);
+    for(;i<end;i++){
+      sctx.putImageData(new ImageData(merged[i].data,gifState.width,gifState.height),0,0);
+      dctx.drawImage(src,c.x,c.y,c.w,c.h,0,0,outW,outH);
+      scaled.push({data:dctx.getImageData(0,0,outW,outH).data,delay:merged[i].delay});
+    }
+    msg.textContent='處理中… '+i+'/'+merged.length+' 幀';
+    if(i<merged.length){setTimeout(step,0);return;}
+    // palette from sampled output pixels
+    var samples=[],stepN=Math.max(1,Math.floor(outW*outH*scaled.length/60000));
+    scaled.forEach(function(fr){
+      for(var px=0;px<outW*outH;px+=stepN){
+        var o=px*4;samples.push([fr.data[o],fr.data[o+1],fr.data[o+2]]);
+      }
+    });
+    var palette=buildPalette(samples,maxColors);
+    var map=makeMapper(palette);
+    var frames=scaled.map(function(fr){
+      var idx=new Uint8Array(outW*outH);
+      if(dither){
+        var buf=new Float32Array(fr.data.length);
+        for(var j=0;j<fr.data.length;j++)buf[j]=fr.data[j];
+        for(var yy=0;yy<outH;yy++)for(var xx=0;xx<outW;xx++){
+          var o=(yy*outW+xx)*4;
+          var r=Math.max(0,Math.min(255,buf[o])),
+              g=Math.max(0,Math.min(255,buf[o+1])),
+              b=Math.max(0,Math.min(255,buf[o+2]));
+          var ci=map(r,g,b);idx[yy*outW+xx]=ci;
+          var er=r-palette[ci][0],eg=g-palette[ci][1],eb=b-palette[ci][2];
+          function spread(nx,ny,f){
+            if(nx<0||nx>=outW||ny>=outH)return;
+            var no=(ny*outW+nx)*4;
+            buf[no]+=er*f;buf[no+1]+=eg*f;buf[no+2]+=eb*f;
+          }
+          spread(xx+1,yy,7/16);spread(xx-1,yy+1,3/16);
+          spread(xx,yy+1,5/16);spread(xx+1,yy+1,1/16);
+        }
+      }else{
+        for(var k=0;k<idx.length;k++)
+          idx[k]=map(fr.data[k*4],fr.data[k*4+1],fr.data[k*4+2]);
+      }
+      return {indices:idx,delay:fr.delay};
+    });
+    var blob=encodeGif(outW,outH,frames,palette);
+    msg.textContent='處理完成：'+outW+'×'+outH+'，'+frames.length+' 幀，'+
+      Math.round(blob.size/1024)+' KB，開始上傳…';
+    uploadBlob(blob,gifState.name);
+  }
+  step();
+}
+$('cropupload').addEventListener('click',processAndUpload);
+)GIFJS";
+
 static void handleRoot() {
   if (!requireAuth()) return;
   refreshMediaList();
@@ -1599,6 +2187,7 @@ static void handleRoot() {
           "button{margin-top:16px;padding:10px 20px}li{margin:6px 0}"
           ".pw{display:flex;gap:8px}.pw input{flex:1}"
           ".pw button{margin-top:0;padding:8px 12px;white-space:nowrap}"
+          ".hdl{position:absolute;width:18px;height:18px;background:#faea4e;border:1px solid #000;box-sizing:border-box}"
           "</style></head><body>";
   html += "<h1>Aiixi-clip 設定</h1>";
   html += "<p>目前模式：" + String(cfg.mode == 1 ? "音樂" : "GIF / 照片") +
@@ -1642,28 +2231,39 @@ static void handleRoot() {
   html += "<button type=\"submit\">儲存並重新開機</button></form>";
   html += "<h2>上傳 GIF / 照片</h2>"
           "<form id=\"upform\" method=\"POST\" action=\"/upload\" enctype=\"multipart/form-data\">"
-          "<input type=\"file\" name=\"file\" accept=\".gif,.jpg,.jpeg\">"
-          "<button type=\"submit\">上傳</button></form>"
+          "<input type=\"file\" id=\"upfile\" name=\"file\" accept=\".gif,.jpg,.jpeg\">"
+          "<button type=\"submit\">直接上傳原檔</button></form>"
+          "<div id=\"editor\" style=\"display:none\">"
+          "<p id=\"cropinfo\"></p>"
+          "<div id=\"cropwrap\" style=\"position:relative;line-height:0;touch-action:none\">"
+          "<canvas id=\"preview\" style=\"width:100%;background:#000\"></canvas>"
+          "<div id=\"cropbox\" style=\"position:absolute;border:2px solid #faea4e;box-sizing:border-box;cursor:move\">"
+          "<span class=\"hdl\" data-h=\"nw\" style=\"left:-9px;top:-9px;cursor:nwse-resize\"></span>"
+          "<span class=\"hdl\" data-h=\"ne\" style=\"right:-9px;top:-9px;cursor:nesw-resize\"></span>"
+          "<span class=\"hdl\" data-h=\"sw\" style=\"left:-9px;bottom:-9px;cursor:nesw-resize\"></span>"
+          "<span class=\"hdl\" data-h=\"se\" style=\"right:-9px;bottom:-9px;cursor:nwse-resize\"></span>"
+          "</div></div>"
+          "<label>輸出寬度 (120-240)</label>"
+          "<input type=\"range\" id=\"outw\" min=\"120\" max=\"240\" step=\"8\" value=\"240\">"
+          "<label>顏色數</label><select id=\"colors\">"
+          "<option value=\"256\">256（畫質最好）</option>"
+          "<option value=\"128\" selected>128</option>"
+          "<option value=\"64\">64</option><option value=\"32\">32（最小）</option></select>"
+          "<label>幀率上限</label><select id=\"fpscap\">"
+          "<option value=\"0\">原幀率</option><option value=\"30\">30 fps</option>"
+          "<option value=\"20\" selected>20 fps</option><option value=\"15\">15 fps</option>"
+          "<option value=\"10\">10 fps</option></select>"
+          "<label><input type=\"checkbox\" id=\"lockratio\" checked style=\"width:auto\"> 鎖定 240:135 比例</label>"
+          "<label><input type=\"checkbox\" id=\"dither\" style=\"width:auto\"> 抖動（漸層較平滑，檔案較大）</label>"
+          "<button type=\"button\" id=\"crop169\">置中 240:135 裁切</button> "
+          "<button type=\"button\" id=\"cropfull\">全圖（不裁切）</button> "
+          "<button type=\"button\" id=\"cropupload\">裁切壓縮後上傳</button>"
+          "</div>"
           "<progress id=\"upbar\" value=\"0\" max=\"100\" style=\"width:100%;display:none\"></progress>"
           "<p id=\"upmsg\"></p>"
-          "<script>"
-          "function togglePw(btn){var inp=btn.previousElementSibling;"
-          "var show=inp.type=='password';inp.type=show?'text':'password';"
-          "btn.textContent=show?'隱藏':'顯示';}"
-          "document.getElementById('upform').addEventListener('submit',function(e){"
-          "e.preventDefault();var f=e.target.querySelector('input[type=file]');"
-          "if(!f.files.length)return;"
-          "var bar=document.getElementById('upbar'),msg=document.getElementById('upmsg');"
-          "bar.style.display='block';bar.value=0;msg.textContent='上傳中…';"
-          "var xhr=new XMLHttpRequest();xhr.open('POST','/upload');"
-          "xhr.upload.onprogress=function(ev){if(ev.lengthComputable){"
-          "var pct=Math.round(ev.loaded*100/ev.total);bar.value=pct;"
-          "msg.textContent='上傳中… '+pct+'%';}};"
-          "xhr.onload=function(){msg.textContent=xhr.status==200?'上傳完成，重新整理中…':'上傳失敗 ('+xhr.status+')';"
-          "if(xhr.status==200)setTimeout(function(){location.reload();},800);};"
-          "xhr.onerror=function(){msg.textContent='上傳失敗，連線中斷';};"
-          "xhr.send(new FormData(e.target));});"
-          "</script>";
+          "<script>";
+  html += GIF_EDITOR_JS;
+  html += "</script>";
   html += "<h2>媒體檔案</h2><ul>";
   if (mediaFiles.empty()) html += "<li>（沒有檔案）</li>";
   for (auto& name : mediaFiles) {
@@ -2069,7 +2669,7 @@ void loop() {
     }
   } else if (controlMenuOpen) {
     if (M5.BtnB.wasClicked()) {
-      controlMenuSel = (controlMenuSel + 1) % 4;
+      controlMenuSel = (controlMenuSel + 1) % 7;
       controlMenuAt = millis();
       drawControlMenu();
     } else if (M5.BtnA.wasClicked()) {
@@ -2093,5 +2693,5 @@ void loop() {
     if (cfg.mode == 0) mediaLoop();
     else musicLoop();
   }
-  delay(5);
+  delay(1);  // 5ms here added jitter to GIF frame deadlines
 }
