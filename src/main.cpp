@@ -1,10 +1,12 @@
-// Aiixi-clip: standalone dual-mode display firmware for M5StickC Plus2.
+// Aiixi-clip: standalone multi-mode display firmware for M5StickC Plus2.
 //
 // Mode 1 (media): fullscreen GIF/photo playback from LittleFS /media/.
 // Mode 2 (music): now-playing display polled from a media_control
 //                 server, with synced lyrics (LRCLIB, then NetEase,
 //                 then Kugou as fallbacks).
-// BtnA short press toggles the mode (persisted in NVS);
+// Mode 3 (BLE):   offline BLE HID media remote (play/pause/next/
+//                 previous/volume), no WiFi needed.
+// BtnA short press cycles the mode (persisted in NVS);
 // BtnA long press opens the WiFi profile menu.
 // BtnB short press advances to the next media file (media mode)
 // or opens the media control menu (music mode).
@@ -57,7 +59,7 @@ struct Config {
   String webPassword;  // empty = WebUI has no auth (avoid lockout)
   uint8_t brightness = 180;
   uint8_t rotation = 1;  // 1 = normal landscape, 3 = flipped 180
-  uint8_t mode = 0;  // 0 = media, 1 = music
+  uint8_t mode = 0;  // 0 = media, 1 = music, 2 = BLE remote
 };
 
 static Config cfg;
@@ -110,6 +112,7 @@ static void loadConfig() {
   cfg.rotation = prefs.getUChar("rotation", cfg.rotation);
   if (cfg.rotation != 1 && cfg.rotation != 3) cfg.rotation = 1;
   cfg.mode = prefs.getUChar("mode", 0);
+  if (cfg.mode > 2) cfg.mode = 0;
   prefs.end();
   while (cfg.mediaUrl.endsWith("/")) cfg.mediaUrl.remove(cfg.mediaUrl.length() - 1);
   if (migrated) {
@@ -634,6 +637,8 @@ static int musicDisplayMode = 0;
 static bool controlMenuOpen = false;
 static int controlMenuSel = 0;
 static uint32_t controlMenuAt = 0;  // last button press in the menu
+static int lastMenuSecond = -1;     // header time currently on screen
+static int lastMenuCountdown = -2;
 static uint32_t lyricsRetryAt = 0;
 
 static String urlEncode(const String& s) {
@@ -1524,6 +1529,50 @@ static void drawProgress() {
 // Music mode BtnB opens this overlay: BtnB cycles, BtnA confirms,
 // 5s idle auto-closes. Actions POST to media_control /api/control/*.
 
+static String formatClock(int64_t ms) {
+  if (ms < 0) ms = 0;
+  long sec = (long)(ms / 1000);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%ld:%02ld", sec / 60, sec % 60);
+  return String(buf);
+}
+
+// Menu header band: playback position / duration, plus interlude
+// countdown when in a gap. Redrawn alone when the second changes.
+static void drawControlMenuHeader() {
+  auto& d = M5.Display;
+  const int boxW = 156, boxH = 130;
+  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
+  d.fillRect(boxX + 2, boxY + 2, boxW - 4, 14, 0x2104);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextColor(0xBDF7, 0x2104);
+  d.setTextDatum(top_left);
+  d.drawString("媒體控制", boxX + 6, boxY + 2);
+  String timeText;
+  int countdown = -1;
+  if (track.valid) {
+    int64_t pos = interpolatedPosition();
+    lastMenuSecond = (int)(pos / 1000);
+    timeText = formatClock(pos) + " / " + formatClock(track.durationMs);
+    int idx = -1;
+    for (int i = 0; i < (int)lyrics.size(); i++) {
+      if (lyrics[i].timeMs <= pos) idx = i;
+      else break;
+    }
+    countdown = interludeCountdown(pos, idx);
+    if (countdown >= 0) {
+      timeText = String("間奏 ") + String(countdown) + " 秒 " + timeText;
+    }
+  } else {
+    lastMenuSecond = -1;
+    timeText = "--:-- / --:--";
+  }
+  lastMenuCountdown = countdown;
+  d.setTextDatum(top_right);
+  d.drawString(timeText, boxX + boxW - 6, boxY + 2);
+  d.setTextDatum(top_left);
+}
+
 static void drawControlMenu() {
   auto& d = M5.Display;
   String labels[7] = {track.isPlaying ? "暫停" : "播放",
@@ -1537,11 +1586,9 @@ static void drawControlMenu() {
   const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
   d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
   d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
-  d.setFont(&lgfx::fonts::efontTW_12);
-  d.setTextColor(0xBDF7, 0x2104);
-  d.setTextDatum(top_center);
-  d.drawString("媒體控制", SCREEN_W / 2, boxY + 2);
+  drawControlMenuHeader();
   d.setFont(&lgfx::fonts::efontTW_14);
+  d.setTextDatum(top_center);
   for (int i = 0; i < 7; i++) {
     int y = boxY + 18 + i * 16;
     if (i == controlMenuSel) {
@@ -1629,7 +1676,23 @@ static void executeControlMenu() {
 static void musicLoop() {
   if (uploadActive) return;  // keep the loop free for the upload
   if (controlMenuOpen) {
-    if (millis() - controlMenuAt >= 5000) closeControlMenu();
+    if (millis() - controlMenuAt >= 5000) {
+      closeControlMenu();
+    } else if (track.valid) {
+      // Header clock ticks from local interpolation; poll stays
+      // paused so nothing redraws under the menu. This does not
+      // reset the 5s auto-close (controlMenuAt untouched).
+      int64_t pos = interpolatedPosition();
+      int idx = -1;
+      for (int i = 0; i < (int)lyrics.size(); i++) {
+        if (lyrics[i].timeMs <= pos) idx = i;
+        else break;
+      }
+      if ((int)(pos / 1000) != lastMenuSecond ||
+          interludeCountdown(pos, idx) != lastMenuCountdown) {
+        drawControlMenuHeader();
+      }
+    }
     return;  // menu overlay owns the screen; poll resumes after close
   }
   if (apMode || WiFi.status() != WL_CONNECTED) {
@@ -1713,6 +1776,216 @@ static void musicLoop() {
   if (millis() - lastProgressAt >= 500) {
     lastProgressAt = millis();
     drawProgress();
+  }
+}
+
+// ---------------------------------------------------------------- BLE mode
+// Offline media remote: BLE HID consumer control. The phone pairs
+// with "Aiixi-clip" and receives play/pause/next/previous/volume
+// keys; no WiFi or media_control needed. The NimBLE stack is only
+// initialised while this mode is active and deinitialised on exit
+// (bonds persist in NVS, so the phone reconnects automatically).
+// WiFi is left as-is: if already connected the WebUI keeps working,
+// but music polling is suspended and no reconnect attempts are made
+// in this mode (see loop()/setup()).
+
+#include <NimBLEDevice.h>
+#include <NimBLEHIDDevice.h>
+
+static bool bleActive = false;               // stack initialised
+static volatile bool bleConnected = false;   // set from NimBLE task
+static bool bleDirty = true;                 // page needs redraw
+static bool bleMenuOpen = false;
+static int bleMenuSel = 0;
+static uint32_t bleMenuAt = 0;
+static uint32_t bleBatteryAt = 0;
+static String bleHint;                       // transient hint line
+static uint32_t bleHintUntil = 0;
+static NimBLEHIDDevice* bleHid = nullptr;
+static NimBLECharacteristic* bleInput = nullptr;
+
+// Consumer-control report: one 16-bit usage ID per report.
+static const uint8_t BLE_REPORT_MAP[] = {
+    0x05, 0x0C,        // Usage Page (Consumer)
+    0x09, 0x01,        // Usage (Consumer Control)
+    0xA1, 0x01,        // Collection (Application)
+    0x15, 0x00,        //   Logical Minimum (0)
+    0x26, 0xFF, 0x03,  //   Logical Maximum (1023)
+    0x19, 0x00,        //   Usage Minimum (0)
+    0x2A, 0xFF, 0x03,  //   Usage Maximum (1023)
+    0x75, 0x10,        //   Report Size (16)
+    0x95, 0x01,        //   Report Count (1)
+    0x81, 0x00,        //   Input (Data,Array,Abs)
+    0xC0               // End Collection
+};
+
+// Consumer usage IDs.
+static const uint16_t BLE_KEY_PLAY_PAUSE = 0x00CD;
+static const uint16_t BLE_KEY_NEXT = 0x00B5;
+static const uint16_t BLE_KEY_PREVIOUS = 0x00B6;
+static const uint16_t BLE_KEY_VOLUME_UP = 0x00E9;
+static const uint16_t BLE_KEY_VOLUME_DOWN = 0x00EA;
+
+class BleServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* server) override {
+    bleConnected = true;
+    bleDirty = true;
+    Serial.println("ble: connected");
+  }
+  void onDisconnect(NimBLEServer* server) override {
+    bleConnected = false;
+    bleDirty = true;
+    Serial.println("ble: disconnected, re-advertising");
+    if (bleActive) NimBLEDevice::startAdvertising();
+  }
+};
+static BleServerCallbacks bleCallbacks;
+
+static void bleStart() {
+  if (bleActive) return;
+  NimBLEDevice::init("Aiixi-clip");
+  // Bonding + Secure Connections, no IO capability (just works):
+  // HID requires an encrypted link, and bonding lets the phone
+  // reconnect without re-pairing.
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+  NimBLEDevice::setSecurityAuth(true, false, true);
+  NimBLEServer* server = NimBLEDevice::createServer();
+  server->setCallbacks(&bleCallbacks, false);
+  bleHid = new NimBLEHIDDevice(server);
+  bleInput = bleHid->inputReport(1);
+  bleHid->manufacturer("Aiixi");
+  bleHid->pnp(0x02, 0x05AC, 0x820A, 0x0110);
+  bleHid->hidInfo(0x00, 0x01);
+  bleHid->reportMap((uint8_t*)BLE_REPORT_MAP, sizeof(BLE_REPORT_MAP));
+  bleHid->startServices();
+  int level = M5.Power.getBatteryLevel();
+  if (level >= 0) bleHid->setBatteryLevel((uint8_t)level);
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->setAppearance(0x03C1);  // HID keyboard
+  adv->addServiceUUID(bleHid->hidService()->getUUID());
+  adv->setScanResponse(true);
+  adv->start();
+  bleActive = true;
+  bleDirty = true;
+  Serial.println("ble: advertising as Aiixi-clip");
+}
+
+static void bleStop() {
+  if (!bleActive) return;
+  bleActive = false;  // before deinit so onDisconnect won't re-advertise
+  bleConnected = false;
+  bleMenuOpen = false;
+  NimBLEDevice::stopAdvertising();
+  delete bleHid;
+  bleHid = nullptr;
+  bleInput = nullptr;
+  NimBLEDevice::deinit(true);  // bonds in NVS are kept
+  Serial.println("ble: stopped");
+}
+
+static bool bleSendKey(uint16_t usage) {
+  if (!bleActive || !bleConnected || !bleInput) return false;
+  uint8_t report[2] = {(uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8)};
+  bleInput->setValue(report, sizeof(report));
+  bleInput->notify();
+  delay(20);
+  report[0] = report[1] = 0;  // key release
+  bleInput->setValue(report, sizeof(report));
+  bleInput->notify();
+  Serial.printf("ble: sent key 0x%04X\n", usage);
+  return true;
+}
+
+static void drawBlePage() {
+  auto& d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  drawWrapped("BLE 模式", 8, 18, SCREEN_W - 16, 16, TFT_WHITE, 1, true);
+  drawWrapped(bleConnected ? "已連線" : "等待配對…", 8, 48,
+              SCREEN_W - 16, 16, bleConnected ? 0x07E0 : 0xFEA0, 1, true);
+  drawWrapped("Aiixi-clip", 8, 74, SCREEN_W - 16, 14, 0xBDF7, 1, true);
+  String hint = (bleHint.length() && millis() < bleHintUntil)
+                    ? bleHint
+                    : String("BtnB 開選單控制播放");
+  drawWrapped(hint, 8, 104, SCREEN_W - 16, 12, 0x8410, 1, true);
+  drawBattery();
+  bleDirty = false;
+}
+
+static const char* BLE_MENU_LABELS[6] = {"播放/暫停", "下一首", "上一首",
+                                         "音量+",     "音量-",   "關閉"};
+
+static void drawBleMenu() {
+  auto& d = M5.Display;
+  const int boxW = 156, boxH = 130;
+  const int boxX = (SCREEN_W - boxW) / 2, boxY = (SCREEN_H - boxH) / 2;
+  d.fillRect(boxX, boxY, boxW, boxH, 0x2104);
+  d.drawRect(boxX, boxY, boxW, boxH, 0x8410);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextColor(0xBDF7, 0x2104);
+  d.setTextDatum(top_left);
+  d.drawString("BLE 控制", boxX + 6, boxY + 2);
+  d.setTextDatum(top_right);
+  d.drawString(bleConnected ? "已連線" : "未連線", boxX + boxW - 6, boxY + 2);
+  d.setFont(&lgfx::fonts::efontTW_14);
+  d.setTextDatum(top_center);
+  for (int i = 0; i < 6; i++) {
+    int y = boxY + 20 + i * 18;
+    if (i == bleMenuSel) {
+      d.fillRect(boxX + 4, y - 1, boxW - 8, 16, 0xFEA0);
+      d.setTextColor(TFT_BLACK, 0xFEA0);
+    } else {
+      d.setTextColor(TFT_WHITE, 0x2104);
+    }
+    d.drawString(BLE_MENU_LABELS[i], SCREEN_W / 2, y);
+  }
+  d.setTextDatum(top_left);
+}
+
+static void openBleMenu() {
+  bleMenuOpen = true;
+  bleMenuSel = 0;
+  bleMenuAt = millis();
+  drawBleMenu();
+}
+
+static void executeBleMenu() {
+  int sel = bleMenuSel;
+  bleMenuOpen = false;
+  if (sel < 5) {
+    static const uint16_t keys[5] = {BLE_KEY_PLAY_PAUSE, BLE_KEY_NEXT,
+                                     BLE_KEY_PREVIOUS, BLE_KEY_VOLUME_UP,
+                                     BLE_KEY_VOLUME_DOWN};
+    if (!bleSendKey(keys[sel])) {
+      bleHint = "未連線，請先配對";
+      bleHintUntil = millis() + 3000;
+    } else {
+      bleHint = String("已送出：") + BLE_MENU_LABELS[sel];
+      bleHintUntil = millis() + 2000;
+    }
+  }
+  drawBlePage();
+}
+
+static void bleLoop() {
+  if (uploadActive) return;
+  if (!bleActive) bleStart();
+  if (bleMenuOpen) {
+    if (millis() - bleMenuAt >= 5000) {
+      bleMenuOpen = false;
+      drawBlePage();
+    } else if (bleDirty) {
+      bleDirty = false;
+      drawBleMenu();  // connection status in header changed
+    }
+    return;
+  }
+  if (bleDirty || millis() - bleBatteryAt >= 30000 ||
+      (bleHint.length() && millis() >= bleHintUntil)) {
+    bleBatteryAt = millis();
+    if (millis() >= bleHintUntil) bleHint = "";
+    drawBlePage();
+    int level = M5.Power.getBatteryLevel();
+    if (bleHid && level >= 0) bleHid->setBatteryLevel((uint8_t)level);
   }
 }
 
@@ -2496,7 +2769,8 @@ static void handleRoot() {
           ".hdl{position:absolute;width:18px;height:18px;background:#faea4e;border:1px solid #000;box-sizing:border-box}"
           "</style></head><body>";
   html += "<h1>Aiixi-clip 設定</h1>";
-  html += "<p>目前模式：" + String(cfg.mode == 1 ? "音樂" : "GIF / 照片") +
+  html += "<p>目前模式：" +
+          String(cfg.mode == 1 ? "音樂" : cfg.mode == 2 ? "BLE" : "GIF / 照片") +
           "（BtnA 短按切換）</p>";
   html += "<form method=\"POST\" action=\"/save\">";
   html += "<p>WiFi 最多 5 組，依順序嘗試連線，SSID 留空表示不用該組。"
@@ -2868,6 +3142,7 @@ static void closeWifiMenu() {
   wifiMenuOpen = false;
   mediaDirty = true;
   musicDirty = true;
+  bleDirty = true;
   drawnTrackKey = "";
 }
 
@@ -2945,7 +3220,9 @@ void setup() {
   bool forceAp = M5.BtnB.isPressed();
 
   drawStatus("Aiixi-clip", forceAp ? "設定模式" : "連線中…");
-  if (forceAp || !connectSta()) {
+  // Booting into BLE mode stays fully offline: no WiFi attempt, no
+  // config AP. BtnB held at boot still forces the config AP.
+  if (forceAp || (cfg.mode != 2 && !connectSta())) {
     startAp();
     drawStatus("設定模式",
                String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
@@ -2953,6 +3230,7 @@ void setup() {
   startWebServer();
   mediaDirty = true;
   musicDirty = true;
+  bleDirty = true;
 }
 
 // BtnB long press: flip the screen 180 degrees so the device can be
@@ -2965,11 +3243,13 @@ static void toggleRotation() {
   M5.Display.fillScreen(TFT_BLACK);
   wifiMenuOpen = false;
   controlMenuOpen = false;
+  bleMenuOpen = false;
+  bleDirty = true;
   closeGif();
   mediaDirty = true;
   musicDirty = true;
   drawnTrackKey = "";
-  if (apMode) {
+  if (apMode && cfg.mode != 2) {
     drawStatus("設定模式",
                String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
   }
@@ -2979,7 +3259,9 @@ static void toggleRotation() {
 void loop() {
   M5.update();
   server.handleClient();
-  wifiReconnectLoop();
+  // BLE mode is offline-first: no WiFi reconnect attempts (an
+  // already-connected WiFi stays up for the WebUI).
+  if (cfg.mode != 2) wifiReconnectLoop();
 
   if (M5.BtnB.wasHold()) {
     toggleRotation();
@@ -3001,23 +3283,35 @@ void loop() {
     } else if (M5.BtnA.wasClicked()) {
       executeControlMenu();
     }
+  } else if (bleMenuOpen) {
+    if (M5.BtnB.wasClicked()) {
+      bleMenuSel = (bleMenuSel + 1) % 6;
+      bleMenuAt = millis();
+      drawBleMenu();
+    } else if (M5.BtnA.wasClicked()) {
+      executeBleMenu();
+    }
   } else if (M5.BtnA.wasHold()) {
     openWifiMenu();
   } else if (M5.BtnA.wasClicked()) {
-    cfg.mode = cfg.mode == 1 ? 0 : 1;
+    cfg.mode = (cfg.mode + 1) % 3;  // GIF -> music -> BLE -> GIF
     saveMode();
     closeGif();
     mediaDirty = true;
     musicDirty = true;
+    bleDirty = true;
     drawnTrackKey = "";
+    if (cfg.mode != 2) bleStop();  // BLE stack only lives in BLE mode
   } else if (M5.BtnB.wasClicked()) {
     if (cfg.mode == 0) mediaNext();
-    else openControlMenu();
+    else if (cfg.mode == 1) openControlMenu();
+    else openBleMenu();
   }
 
   if (!wifiMenuOpen) {
     if (cfg.mode == 0) mediaLoop();
-    else musicLoop();
+    else if (cfg.mode == 1) musicLoop();
+    else bleLoop();
   }
   delay(1);  // 5ms here added jitter to GIF frame deadlines
 }
