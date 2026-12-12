@@ -243,8 +243,16 @@ static uint32_t gifNextFrameAt = 0;
 static bool gifEnded = false;  // last frame shown, reopen when due
 static int gifDstX = 0, gifDstY = 0, gifDstW = SCREEN_W, gifDstH = SCREEN_H;
 static int gifSrcW = 1, gifSrcH = 1;
-static int gifLastDstY = -1;
-static uint16_t gifLineBuf[SCREEN_W];
+// Persistent composite canvas: partial frames and transparency must
+// composite over the previous frame, so lines cannot go straight to
+// the display. Allocated in PSRAM on first use (240*135*2 = 65KB).
+static uint16_t* gifCanvas = nullptr;
+static uint16_t* gifCanvasBackup = nullptr;  // disposal method 3
+static bool gifFrameStart = true;  // next draw callback begins a frame
+static bool gifPrevValid = false;
+static int gifPrevX = 0, gifPrevY = 0, gifPrevW = 0, gifPrevH = 0;
+static uint8_t gifPrevDisposal = 0;
+static uint16_t gifPrevBg = 0;
 
 static bool hasExt(const String& name, const char* ext) {
   String n = name;
@@ -296,33 +304,64 @@ static int32_t gifSeekCb(GIFFILE* pFile, int32_t iPosition) {
   return iPosition;
 }
 
-// One source line of palette indices, scaled nearest-neighbour into
-// the destination rectangle. Transparent pixels are drawn black;
-// partial-frame GIFs composite over the previous frame otherwise.
-static void gifDrawCb(GIFDRAW* pDraw) {
-  int srcY = pDraw->iY + pDraw->y;
-  int dstY = gifDstY + (int)((int64_t)srcY * gifDstH / gifSrcH);
-  if (dstY < 0 || dstY >= SCREEN_H) return;
-  if (dstY == gifLastDstY && gifDstH < gifSrcH) return;
-  gifLastDstY = dstY;
+// Map a source-space rect to destination pixels and fill it.
+static void gifFillSrcRect(int sx, int sy, int sw, int sh, uint16_t color) {
+  int x0 = gifDstX + (int)((int64_t)sx * gifDstW / gifSrcW);
+  int x1 = gifDstX + (int)((int64_t)(sx + sw) * gifDstW / gifSrcW);
+  int y0 = gifDstY + (int)((int64_t)sy * gifDstH / gifSrcH);
+  int y1 = gifDstY + (int)((int64_t)(sy + sh) * gifDstH / gifSrcH);
+  if (x1 <= x0) x1 = x0 + 1;
+  if (y1 <= y0) y1 = y0 + 1;
+  for (int y = max(y0, 0); y < min(y1, SCREEN_H); y++) {
+    for (int x = max(x0, 0); x < min(x1, SCREEN_W); x++) {
+      gifCanvas[y * SCREEN_W + x] = color;
+    }
+  }
+}
 
+// One source line of palette indices, scaled nearest-neighbour into
+// the composite canvas. Transparent pixels keep the previous frame;
+// disposal of the previous frame is applied at frame start.
+static void gifDrawCb(GIFDRAW* pDraw) {
+  if (!gifCanvas) return;
+  if (gifFrameStart) {
+    gifFrameStart = false;
+    if (gifPrevValid && gifPrevDisposal == 2) {
+      // Restore previous frame area to background color.
+      gifFillSrcRect(gifPrevX, gifPrevY, gifPrevW, gifPrevH, gifPrevBg);
+    } else if (gifPrevValid && gifPrevDisposal == 3 && gifCanvasBackup) {
+      memcpy(gifCanvas, gifCanvasBackup,
+             SCREEN_W * SCREEN_H * sizeof(uint16_t));
+    }
+    if (pDraw->ucDisposalMethod == 3 && gifCanvasBackup) {
+      memcpy(gifCanvasBackup, gifCanvas,
+             SCREEN_W * SCREEN_H * sizeof(uint16_t));
+    }
+    gifPrevValid = true;
+    gifPrevX = pDraw->iX;
+    gifPrevY = pDraw->iY;
+    gifPrevW = pDraw->iWidth;
+    gifPrevH = pDraw->iHeight;
+    gifPrevDisposal = pDraw->ucDisposalMethod;
+    gifPrevBg = pDraw->pPalette[pDraw->ucBackground];
+  }
+  int srcY = pDraw->iY + pDraw->y;
+  int dstY0 = gifDstY + (int)((int64_t)srcY * gifDstH / gifSrcH);
+  int dstY1 = gifDstY + (int)((int64_t)(srcY + 1) * gifDstH / gifSrcH);
+  if (dstY1 <= dstY0) dstY1 = dstY0 + 1;
   int dstX0 = gifDstX + (int)((int64_t)pDraw->iX * gifDstW / gifSrcW);
   int dstX1 = gifDstX + (int)((int64_t)(pDraw->iX + pDraw->iWidth) * gifDstW / gifSrcW);
   if (dstX1 <= dstX0) dstX1 = dstX0 + 1;
-  for (int dx = dstX0; dx < dstX1 && dx < SCREEN_W; dx++) {
-    if (dx < 0) continue;
-    int sx = (int)((int64_t)(dx - gifDstX) * gifSrcW / gifDstW) - pDraw->iX;
-    if (sx < 0) sx = 0;
-    if (sx >= pDraw->iWidth) sx = pDraw->iWidth - 1;
-    uint8_t idx = pDraw->pPixels[sx];
-    gifLineBuf[dx] = (pDraw->ucHasTransparency && idx == pDraw->ucTransparent)
-                         ? (uint16_t)TFT_BLACK
-                         : pDraw->pPalette[idx];
-  }
-  int dstYEnd = gifDstY + (int)((int64_t)(srcY + 1) * gifDstH / gifSrcH);
-  if (dstYEnd <= dstY) dstYEnd = dstY + 1;
-  for (int y = dstY; y < dstYEnd && y < SCREEN_H; y++) {
-    M5.Display.pushImage(0, y, SCREEN_W, 1, gifLineBuf);
+  for (int y = max(dstY0, 0); y < min(dstY1, SCREEN_H); y++) {
+    uint16_t* row = gifCanvas + y * SCREEN_W;
+    for (int dx = max(dstX0, 0); dx < min(dstX1, SCREEN_W); dx++) {
+      int sx = (int)((int64_t)(dx - gifDstX) * gifSrcW / gifDstW) - pDraw->iX;
+      if (sx < 0) sx = 0;
+      if (sx >= pDraw->iWidth) sx = pDraw->iWidth - 1;
+      uint8_t idx = pDraw->pPixels[sx];
+      if (pDraw->ucHasTransparency && idx == pDraw->ucTransparent) continue;
+      row[dx] = pDraw->pPalette[idx];
+    }
   }
 }
 
@@ -372,7 +411,17 @@ static void showMediaFile() {
   String name = mediaFiles[mediaIndex];
   String path = String(MEDIA_DIR) + "/" + name;
   M5.Display.fillScreen(TFT_BLACK);
-  memset(gifLineBuf, 0, sizeof(gifLineBuf));
+  if (!gifCanvas) {
+    gifCanvas = (uint16_t*)ps_malloc(SCREEN_W * SCREEN_H * sizeof(uint16_t));
+    if (!gifCanvas)
+      gifCanvas = (uint16_t*)malloc(SCREEN_W * SCREEN_H * sizeof(uint16_t));
+    gifCanvasBackup =
+        (uint16_t*)ps_malloc(SCREEN_W * SCREEN_H * sizeof(uint16_t));
+  }
+  if (gifCanvas)
+    memset(gifCanvas, 0, SCREEN_W * SCREEN_H * sizeof(uint16_t));
+  gifPrevValid = false;
+  gifFrameStart = true;
 
   if (hasExt(name, ".gif")) {
     gif.begin(GIF_PALETTE_RGB565_BE);
@@ -385,7 +434,6 @@ static void showMediaFile() {
       gifDstH = max(1, (int)(gifSrcH * scale));
       gifDstX = (SCREEN_W - gifDstW) / 2;
       gifDstY = (SCREEN_H - gifDstH) / 2;
-      gifLastDstY = -1;
       gifNextFrameAt = 0;
       gifEnded = false;
       Serial.printf("gif: %s %dx%d -> %dx%d\n", name.c_str(), gifSrcW,
@@ -436,8 +484,12 @@ static void mediaLoop() {
       return;
     }
     int delayMs = 0;
-    gifLastDstY = -1;
+    gifFrameStart = true;
     int rc = gif.playFrame(false, &delayMs);
+    if (rc >= 0 && gifCanvas) {
+      M5.Display.pushImage(0, 0, SCREEN_W, SCREEN_H, gifCanvas);
+      drawBattery();
+    }
     if (delayMs < 20) delayMs = 20;
     if (delayMs > 1000) delayMs = 1000;
     gifNextFrameAt = millis() + delayMs;
