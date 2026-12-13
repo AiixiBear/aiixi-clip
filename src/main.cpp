@@ -2,8 +2,8 @@
 //
 // Mode 1 (media): fullscreen GIF/photo playback from LittleFS /media/.
 // Mode 2 (music): now-playing display polled from a media_control
-//                 server, with synced lyrics (LRCLIB, then NetEase,
-//                 then Kugou as fallbacks).
+//                 server, with synced lyrics (Paxsenix/Apple Music
+//                 TTML first, then LRCLIB, NetEase, Kugou).
 // Mode 3 (BLE):   offline BLE HID media remote (play/pause/next/
 //                 previous/volume), no WiFi needed.
 // Mode 4 (clock): large HH:MM:SS + date from the BM8563 RTC,
@@ -29,6 +29,7 @@
 #include <ArduinoJson.h>
 #include <AnimatedGIF.h>
 #include <mbedtls/base64.h>  // Kugou lyric download is base64 LRC
+#include <mbedtls/md.h>      // HMAC-SHA1 for TOTP
 #include <vector>
 #include <algorithm>
 #include <time.h>
@@ -66,7 +67,19 @@ struct Config {
   uint16_t screenTimeoutSec = 0;  // 0 = never (default)
   uint8_t rotation = 1;  // 1 = normal landscape, 3 = flipped 180
   uint8_t mode = 0;  // 0 = media, 1 = music, 2 = BLE remote, 3 = clock
+  bool wifiOff = false;     // radio fully off (menu toggle, persisted)
+  uint8_t weatherCounty = 13;  // index into kCounties (13 = 臺南市)
 };
+
+// TOTP accounts (label + base32 secret), stored in NVS, managed in
+// the WebUI. Secrets are never echoed back to the browser.
+static const int MAX_TOTP = 5;
+struct TotpEntry {
+  String label;
+  String secret;  // base32, as entered (normalised on save)
+};
+static TotpEntry totpEntries[MAX_TOTP];
+static int totpCount = 0;
 
 static Config cfg;
 static Preferences prefs;
@@ -89,6 +102,20 @@ static void saveConfig() {
   prefs.putUChar("brightness", cfg.brightness);
   prefs.putUShort("scr_timeout", cfg.screenTimeoutSec);
   prefs.putUChar("rotation", cfg.rotation);
+  prefs.putBool("wifi_off", cfg.wifiOff);
+  prefs.putUChar("wx_county", cfg.weatherCounty);
+  prefs.end();
+}
+
+static void saveTotpEntries() {
+  prefs.begin("aiixi-clip", false);
+  prefs.putUChar("totp_n", (uint8_t)totpCount);
+  for (int i = 0; i < MAX_TOTP; i++) {
+    prefs.putString(("totp_l" + String(i)).c_str(),
+                    i < totpCount ? totpEntries[i].label : String(""));
+    prefs.putString(("totp_s" + String(i)).c_str(),
+                    i < totpCount ? totpEntries[i].secret : String(""));
+  }
   prefs.end();
 }
 
@@ -121,6 +148,16 @@ static void loadConfig() {
   if (cfg.rotation != 1 && cfg.rotation != 3) cfg.rotation = 1;
   cfg.mode = prefs.getUChar("mode", 0);
   if (cfg.mode > 3) cfg.mode = 0;
+  cfg.wifiOff = prefs.getBool("wifi_off", false);
+  cfg.weatherCounty = prefs.getUChar("wx_county", cfg.weatherCounty);
+  totpCount = prefs.getUChar("totp_n", 0);
+  if (totpCount > MAX_TOTP) totpCount = MAX_TOTP;
+  for (int i = 0; i < totpCount; i++) {
+    totpEntries[i].label =
+        prefs.getString(("totp_l" + String(i)).c_str(), "");
+    totpEntries[i].secret =
+        prefs.getString(("totp_s" + String(i)).c_str(), "");
+  }
   prefs.end();
   while (cfg.mediaUrl.endsWith("/")) cfg.mediaUrl.remove(cfg.mediaUrl.length() - 1);
   if (migrated) {
@@ -191,6 +228,16 @@ static void cycleBrightness() {
   saveDisplaySettings();
   Serial.printf("display: brightness %u\n", cfg.brightness);
 }
+
+// WiFi on/off toggle (all menus). Turning off kills the radio
+// entirely: no reconnect attempts, no config AP, no mDNS/SSE.
+// Turning on resumes the normal profile-connect flow. Menu only:
+// a WebUI switch would lock the user out of the WebUI itself.
+static void setWifiOff(bool off);  // defined in the network section
+static String wifiToggleLabel() {
+  return cfg.wifiOff ? "WiFi：關" : "WiFi：開";
+}
+static void cycleWifiToggle() { setWifiOff(!cfg.wifiOff); }
 
 // media_control base URL for the current connection. On a hotspot-type
 // profile the phone itself is the gateway, so the LAN address in
@@ -310,8 +357,32 @@ static bool containsKana(const String& s) {
   return false;
 }
 
+// Spanish/Latin-1 accents (á é í ó ú ü ñ ¡ ¿, U+00A1..U+00FF):
+// efontTW has almost no Latin-1 glyphs (verified by parsing its
+// U8g2 glyph table: only § ¯ ° ± · × ÷ above ASCII), while the
+// already-linked efontJA fonts carry the full Latin-1 range, so
+// accented Latin text renders with the JA font at zero flash cost.
+// Mixed CJK+accent text keeps TW (JA may lack Traditional glyphs);
+// accents then show as dummy boxes, the rarer case.
+static bool containsLatin1Accent(const String& s) {
+  for (size_t i = 0; i + 1 < s.length(); i++) {
+    uint8_t a = (uint8_t)s[i], b = (uint8_t)s[i + 1];
+    // U+00A0..U+00BF = C2 A0..BF (¡ ¿), U+00C0..U+00FF = C3 80..BF
+    if ((a == 0xC2 && b >= 0xA1) || a == 0xC3) return true;
+  }
+  return false;
+}
+static bool containsCjk(const String& s) {
+  for (size_t i = 0; i + 2 < s.length(); i++) {
+    uint8_t a = (uint8_t)s[i];
+    if (a >= 0xE4 && a <= 0xE9) return true;  // U+4000..U+9FFF lead
+  }
+  return false;
+}
+
 static const lgfx::IFont* pickFont(const String& s, int size) {
-  bool ja = containsKana(s);
+  bool ja = containsKana(s) ||
+            (containsLatin1Accent(s) && !containsCjk(s));
   if (size >= 16) return ja ? (const lgfx::IFont*)&lgfx::fonts::efontJA_16
                             : (const lgfx::IFont*)&lgfx::fonts::efontTW_16;
   if (size >= 14) return ja ? (const lgfx::IFont*)&lgfx::fonts::efontJA_14
@@ -761,6 +832,7 @@ static void mediaNext() {
 struct LyricLine {
   int32_t timeMs;
   String text;
+  String backing;  // backing-vocal line (x-bg), empty when none
 };
 
 struct TrackState {
@@ -778,12 +850,27 @@ struct TrackState {
 static TrackState track;
 static int64_t serverOffsetMs = 0;  // phone clock minus device millis
 static bool serverOffsetValid = false;
+// Offset estimate quality: a poll sample's uncertainty is half its
+// round-trip time, so only the lowest-RTT sample is kept. An
+// epoch-derived estimate (device NTP/RTC clock vs phone clock) is
+// a stopgap until a poll sample replaces it.
+static uint32_t serverOffsetRttMs = 0xFFFFFFFF;
+static bool serverOffsetFromEpoch = false;
+static uint32_t serverOffsetAt = 0;
+static uint32_t lastCalibPollAt = 0;
+// On-device diagnostics (menu status line, no serial needed):
+// age of the last snapshot when it was received, and how long the
+// last blocking lyrics fetch froze the music loop.
+static int64_t lastSnapshotAgeMs = -1;   // -1 = unknown yet
+static uint32_t lastLyricsFetchMs = 0;
 static std::vector<LyricLine> lyrics;
 static String lyricsKey;       // track identity the lyrics belong to
 static String plainLyrics;     // fallback when no synced lyrics
 static String lyricsSource = "無歌詞";  // provider shown in the menu
 static int currentLyricIdx = -2;
 static int lastCountdownSec = -1;  // interlude countdown on screen
+static int interludeForNextIdx = -999;  // latched interlude target
+static int64_t interludeLastPos = -1;
 static String drawnTrackKey;   // identity currently on screen
 static uint32_t lastPollAt = 0;
 static uint32_t lastProgressAt = 0;
@@ -866,7 +953,36 @@ static void parseLrc(const char* lrc) {
       line = line.substring(close + 1);
       line.trim();
     }
-    if (timeMs >= 0 && line.length()) lyrics.push_back({timeMs, line});
+    if (timeMs >= 0 && line.length()) {
+      // Fallback providers have no backing track, but many LRCs put
+      // backing vocals in trailing parentheses; split those out so
+      // they render as the small backing line too.
+      String backing;
+      int open = -1;
+      for (int i = (int)line.length() - 1; i >= 0; i--) {
+        if (line[i] == '(') { open = i; break; }
+        if (i >= 2 && line.substring(i - 2, i + 1) == "（") {
+          open = i - 2;
+          break;
+        }
+      }
+      bool closes = line.endsWith(")") || line.endsWith("）");
+      if (open > 0 && closes) {
+        String main = line.substring(0, open);
+        main.trim();
+        String inner = line.substring(open);
+        inner.replace("(", "");
+        inner.replace(")", "");
+        inner.replace("（", "");
+        inner.replace("）", "");
+        inner.trim();
+        if (main.length() && inner.length() && inner.length() <= 60) {
+          line = main;
+          backing = inner;
+        }
+      }
+      lyrics.push_back({timeMs, line, backing});
+    }
   }
   std::sort(lyrics.begin(), lyrics.end(),
             [](const LyricLine& a, const LyricLine& b) { return a.timeMs < b.timeMs; });
@@ -952,7 +1068,7 @@ class HttpBodyStream : public Stream {
     uint32_t start = millis();
     while (client_->available() == 0) {
       if (!client_->connected()) return false;
-      if (millis() - start > 6000) {
+      if (millis() - start > 3000) {
         truncated_ = true;
         return false;
       }
@@ -1079,7 +1195,7 @@ static bool lrclibQuery(const String& url, bool isSearch) {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  http.setTimeout(4000);
+  http.setTimeout(3000);
   http.setUserAgent("Aiixi-clip/1.0 (M5StickC Plus2 DIY display)");
   static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
   http.collectHeaders(kHeaders, 2);
@@ -1155,7 +1271,7 @@ static int httpsJson(const char* tag, const String& url,
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  http.setTimeout(4000);
+  http.setTimeout(3000);
   http.setUserAgent(
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36");
@@ -1344,29 +1460,440 @@ static bool kugouLyrics(const String& clean, const String& artist) {
   return !lyrics.empty();
 }
 
+
+// ------------------------------------------------------------------
+// First lyric provider: Paxsenix (Apple Music TTML proxy, no key).
+// iTunes Search resolves title/artist to an Apple track id, then
+// lyrics.paxsenix.org returns the TTML in a JSON envelope. TTML is
+// the only source here with a real backing-vocal track
+// (ttm:role="x-bg" spans); transliterations (pinyin) are ignored.
+// The ~60KB+ document is parsed as a stream: JSON string escapes
+// are decoded on the fly and only per-line begin/text/backing are
+// kept, so the whole TTML never lands in RAM. Any failure falls
+// through to the LRCLIB -> NetEase -> Kugou chain unchanged.
+
+// Remember a track Paxsenix definitively has nothing for (no iTunes
+// match / empty TTML) so the 3x lyric retry does not re-hammer it.
+// Network/HTTP errors are not remembered; a retry may succeed.
+static String paxsenixMissKey;
+
+// Lowercase ASCII, drop parenthetical suffixes and punctuation
+// spacing, for title matching ("孤勇者 (《...》主題曲)" -> "孤勇者").
+static String normalizeTitle(const String& in) {
+  String out;
+  int depth = 0;
+  for (size_t i = 0; i < in.length();) {
+    uint8_t c = (uint8_t)in[i];
+    // Full-width parentheses are 3-byte UTF-8 sequences.
+    if (c == 0xEF && i + 2 < in.length() &&
+        (uint8_t)in[i + 1] == 0xBC &&
+        ((uint8_t)in[i + 2] == 0x88 || (uint8_t)in[i + 2] == 0x89)) {
+      depth += ((uint8_t)in[i + 2] == 0x88) ? 1 : -1;
+      if (depth < 0) depth = 0;
+      i += 3;
+      continue;
+    }
+    if (c == '(' || c == '[') { depth++; i++; continue; }
+    if (c == ')' || c == ']') { if (depth > 0) depth--; i++; continue; }
+    if (depth == 0) {
+      if (c >= 'A' && c <= 'Z') c += 32;
+      if (c != ' ' && c != '\t') out += (char)c;
+    }
+    i++;
+  }
+  return out;
+}
+
+// TTML clock: "22.262", "3:19.899" or "0:03:19.899" -> ms, -1 bad.
+static int32_t parseTtmlTime(const String& v) {
+  if (!v.length()) return -1;
+  int lastColon = v.lastIndexOf(':');
+  String last = lastColon < 0 ? v : v.substring(lastColon + 1);
+  if (!last.length()) return -1;
+  int32_t mins = 0;
+  int s0 = 0;
+  while (lastColon >= 0) {
+    int colon = v.indexOf(':', s0);
+    if (colon < 0) return -1;
+    mins = mins * 60 + v.substring(s0, colon).toInt();
+    if (colon == lastColon) break;
+    s0 = colon + 1;
+  }
+  return mins * 60000 + (int32_t)(last.toFloat() * 1000 + 0.5f);
+}
+
+// Byte reader over the JSON envelope that yields the decoded
+// "content" string (the TTML) one byte at a time.
+class JsonContentReader {
+ public:
+  explicit JsonContentReader(HttpBodyStream& body) : body_(body) {}
+
+  // Skip the envelope up to the opening quote of "content"'s value.
+  bool seekContent() {
+    static const char kKey[] = "\"content\"";
+    size_t matched = 0;
+    int c;
+    while ((c = body_.read()) >= 0) {
+      if (c == kKey[matched]) {
+        if (++matched == sizeof(kKey) - 1) break;
+      } else {
+        matched = (c == '"') ? 1 : 0;
+      }
+    }
+    if (matched != sizeof(kKey) - 1) return false;
+    // Skip whitespace, ':', whitespace, then the opening quote.
+    while ((c = body_.read()) >= 0) {
+      if (c == '"') return true;
+      if (c != ':' && c != ' ' && c != '\t' && c != '\r' && c != '\n')
+        return false;
+    }
+    return false;
+  }
+
+  // Next decoded byte of the content string, -1 at its end/EOF.
+  int read() {
+    if (pendingLen_ > 0) {
+      int c = pending_[pendingPos_++];
+      if (pendingPos_ >= pendingLen_) { pendingLen_ = 0; pendingPos_ = 0; }
+      return c;
+    }
+    int c = body_.read();
+    if (c < 0 || c == '"') return -1;  // closing quote ends content
+    if (c != '\\') return c;
+    int e = body_.read();
+    switch (e) {
+      case '"': return '"';
+      case '\\': return '\\';
+      case '/': return '/';
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case 'b': return '\b';
+      case 'f': return '\f';
+      case 'u': {
+        uint32_t cp = readHex4();
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+          // Possible surrogate pair: \uDC00-\uDFFF follows.
+          int c1 = body_.read();
+          int c2 = body_.read();
+          if (c1 == '\\' && c2 == 'u') {
+            uint32_t lo = readHex4();
+            if (lo >= 0xDC00 && lo <= 0xDFFF)
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+          }
+        }
+        encodeUtf8(cp);
+        return read();
+      }
+      default: return e;
+    }
+  }
+
+ private:
+  uint32_t readHex4() {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+      int c = body_.read();
+      v <<= 4;
+      if (c >= '0' && c <= '9') v += c - '0';
+      else if (c >= 'a' && c <= 'f') v += c - 'a' + 10;
+      else if (c >= 'A' && c <= 'F') v += c - 'A' + 10;
+    }
+    return v;
+  }
+
+  void encodeUtf8(uint32_t cp) {
+    pendingPos_ = 0;
+    if (cp < 0x80) {
+      pending_[0] = (uint8_t)cp;
+      pendingLen_ = 1;
+    } else if (cp < 0x800) {
+      pending_[0] = 0xC0 | (cp >> 6);
+      pending_[1] = 0x80 | (cp & 0x3F);
+      pendingLen_ = 2;
+    } else if (cp < 0x10000) {
+      pending_[0] = 0xE0 | (cp >> 12);
+      pending_[1] = 0x80 | ((cp >> 6) & 0x3F);
+      pending_[2] = 0x80 | (cp & 0x3F);
+      pendingLen_ = 3;
+    } else {
+      pending_[0] = 0xF0 | (cp >> 18);
+      pending_[1] = 0x80 | ((cp >> 12) & 0x3F);
+      pending_[2] = 0x80 | ((cp >> 6) & 0x3F);
+      pending_[3] = 0x80 | (cp & 0x3F);
+      pendingLen_ = 4;
+    }
+  }
+
+  HttpBodyStream& body_;
+  uint8_t pending_[4];
+  int pendingLen_ = 0;
+  int pendingPos_ = 0;
+};
+
+static String collapseSpaces(const String& in) {
+  String out;
+  bool lastSpace = true;  // also trims the front
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (!lastSpace) out += ' ';
+      lastSpace = true;
+    } else {
+      out += c;
+      lastSpace = false;
+    }
+  }
+  out.trim();
+  return out;
+}
+
+static String stripOuterParens(String s) {
+  s = collapseSpaces(s);
+  if ((s.startsWith("(") && s.endsWith(")")) ||
+      (s.startsWith("（") && s.endsWith("）"))) {
+    s = s.substring(s.startsWith("(") ? 1 : 3,
+                    s.length() - (s.endsWith(")") ? 1 : 3));
+    s.trim();
+  }
+  return s;
+}
+
+// Stream-parse TTML from the Paxsenix envelope into `out`.
+// Only <body> content is read, so head metadata, translations and
+// transliterations (pinyin) never reach the lyric lines.
+static bool parseTtmlStream(HttpBodyStream& body,
+                            std::vector<LyricLine>& out) {
+  JsonContentReader reader(body);
+  if (!reader.seekContent()) {
+    Serial.println("paxsenix: no content field in envelope");
+    return false;
+  }
+  bool inBody = false;
+  bool sawBodyEnd = false;
+  bool inP = false;
+  int32_t pBegin = -1;
+  String mainText, bgText;
+  // Span stack: true = this span is (inside) an x-bg backing span.
+  bool spanBg[16];
+  int spanDepth = 0;
+  String tag;
+  bool inTag = false;
+  int c;
+  while ((c = reader.read()) >= 0) {
+    if (inTag) {
+      if (c == '>') {
+        inTag = false;
+        String t = tag;
+        tag = "";
+        bool closing = t.startsWith("/");
+        if (closing) t = t.substring(1);
+        // Tag name is up to the first space.
+        int sp = t.indexOf(' ');
+        String name = sp < 0 ? t : t.substring(0, sp);
+        if (name == "body") {
+          if (closing) { sawBodyEnd = true; break; }
+          inBody = true;
+        } else if (!inBody) {
+          continue;
+        } else if (name == "p" && !closing) {
+          inP = true;
+          pBegin = -1;
+          mainText = "";
+          bgText = "";
+          spanDepth = 0;
+          int at = t.indexOf("begin=\"");
+          if (at >= 0) {
+            int from = at + 7;
+            int to = t.indexOf('"', from);
+            if (to > from) pBegin = parseTtmlTime(t.substring(from, to));
+          }
+        } else if (name == "p" && closing) {
+          if (inP && pBegin >= 0) {
+            String text = collapseSpaces(mainText);
+            if (text.length() && out.size() < 300) {
+              out.push_back({pBegin, text, stripOuterParens(bgText)});
+            }
+          }
+          inP = false;
+        } else if (name == "span" && inP) {
+          if (closing) {
+            if (spanDepth > 0) spanDepth--;
+          } else if (!t.endsWith("/")) {
+            bool isBg = t.indexOf("x-bg") >= 0;
+            bool parentBg = spanDepth > 0 && spanBg[spanDepth - 1];
+            if (spanDepth < 16) spanBg[spanDepth++] = isBg || parentBg;
+          }
+        }
+        // br and everything else: ignored (br inside a line is a
+        // visual break; a space keeps words apart).
+        if (inP && name == "br") {
+          if (spanDepth > 0 && spanBg[spanDepth - 1]) bgText += ' ';
+          else mainText += ' ';
+        }
+      } else if (tag.length() < 512) {
+        tag += (char)c;
+      }
+      continue;
+    }
+    if (c == '<') {
+      inTag = true;
+      tag = "";
+      continue;
+    }
+    if (!inBody || !inP) continue;
+    String& dst = (spanDepth > 0 && spanBg[spanDepth - 1]) ? bgText
+                                                           : mainText;
+    if (dst.length() > 400) continue;
+    if (c == '&') {
+      // Minimal entity decoding for lyric text.
+      String ent;
+      int e;
+      while ((e = reader.read()) >= 0 && e != ';' && ent.length() < 10)
+        ent += (char)e;
+      if (ent == "amp") dst += '&';
+      else if (ent == "lt") dst += '<';
+      else if (ent == "gt") dst += '>';
+      else if (ent == "quot") dst += '"';
+      else if (ent == "apos") dst += '\'';
+      else if (ent.startsWith("#")) {
+        long cp = ent.substring(1).toInt();
+        if (cp > 0 && cp < 128) dst += (char)cp;
+      }
+      continue;
+    }
+    dst += (char)c;
+  }
+  std::sort(out.begin(), out.end(),
+            [](const LyricLine& a, const LyricLine& b) {
+              return a.timeMs < b.timeMs;
+            });
+  Serial.printf("paxsenix ttml: %u lines, body %s, %u bytes read\n",
+                (unsigned)out.size(), sawBodyEnd ? "complete" : "partial",
+                (unsigned)body.totalRead());
+  // Accept a complete document with any lines, or a long partial
+  // one; a handful of lines from a truncated stream is a miss.
+  return out.size() >= 3 || (sawBodyEnd && !out.empty());
+}
+
+static bool paxsenixLyrics(const String& clean, const String& artist) {
+  String key = trackKeyOf(track);
+  if (key == paxsenixMissKey) {
+    Serial.println("paxsenix: known miss for this track, skipping");
+    return false;
+  }
+  // 1) iTunes Search: resolve to an Apple track id.
+  JsonDocument filter(&psramAllocator);
+  JsonObject fRes = filter["results"][0].to<JsonObject>();
+  fRes["trackId"] = true;
+  fRes["trackName"] = true;
+  fRes["artistName"] = true;
+  fRes["trackTimeMillis"] = true;
+  JsonDocument doc(&psramAllocator);
+  int code = httpsJson(
+      "paxsenix itunes",
+      "https://itunes.apple.com/search?term=" +
+          urlEncode(clean + " " + artist) +
+          "&entity=song&limit=5&country=TW",
+      nullptr, nullptr, filter, doc);
+  if (code != HTTP_CODE_OK) return false;  // network: retry may work
+  String wantTitle = normalizeTitle(clean);
+  String wantArtist = normalizeTitle(artist);
+  long wantDur = (long)(track.durationMs / 1000);
+  long long bestId = 0;
+  long bestDiff = 1000000;
+  for (JsonObject r : doc["results"].as<JsonArray>()) {
+    String name = normalizeTitle(String(r["trackName"] | ""));
+    if (!name.length() || !wantTitle.length()) continue;
+    // Title must match after stripping parenthetical suffixes
+    // (either direction contains, for feat./version decorations).
+    if (name != wantTitle && name.indexOf(wantTitle) < 0 &&
+        wantTitle.indexOf(name) < 0)
+      continue;
+    long dur = (long)((r["trackTimeMillis"] | 0LL) / 1000);
+    long diff = (wantDur > 0 && dur > 0) ? labs(dur - wantDur) : 0;
+    if (diff > 30) continue;
+    // Prefer an artist match when durations tie-ish.
+    String who = normalizeTitle(String(r["artistName"] | ""));
+    long score = diff;
+    if (wantArtist.length() && who.indexOf(wantArtist) < 0 &&
+        wantArtist.indexOf(who) < 0)
+      score += 15;
+    if (score < bestDiff) {
+      bestDiff = score;
+      bestId = r["trackId"] | 0LL;
+    }
+  }
+  Serial.printf("paxsenix itunes: best id %lld score %ld\n", bestId,
+                bestDiff);
+  if (!bestId) {
+    paxsenixMissKey = key;  // definitive miss: do not re-ask
+    return false;
+  }
+  // 2) Paxsenix TTML for that id, stream-parsed.
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(4000);
+  http.setUserAgent("Aiixi-clip/1.0 (M5StickC Plus2 DIY display)");
+  static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
+  http.collectHeaders(kHeaders, 2);
+  String url = "https://lyrics.paxsenix.org/apple-music/lyrics?id=" +
+               String(bestId) + "&ttml=true";
+  if (!http.begin(client, url)) {
+    Serial.println("paxsenix: begin failed");
+    return false;
+  }
+  code = http.GET();
+  bool ok = false;
+  if (code == HTTP_CODE_OK) {
+    bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
+    HttpBodyStream body(http.getStreamPtr(), chunked, http.getSize());
+    std::vector<LyricLine> parsed;
+    if (parseTtmlStream(body, parsed)) {
+      lyrics = parsed;
+      lyricsSource = "Paxsenix";
+      ok = true;
+    } else {
+      paxsenixMissKey = key;  // no usable TTML for this track
+    }
+  }
+  Serial.printf("paxsenix: HTTP %d, %u synced lines\n", code,
+                (unsigned)lyrics.size());
+  http.end();
+  return ok;
+}
+
+// Total wall-clock budget for one fetchLyrics() chain. The chain
+// is blocking (Paxsenix iTunes+TTML, up to 4 LRCLIB queries,
+// NetEase, Kugou - each with its own TLS handshake), so without a
+// cap a slow/missing track freezes the music screen and SSE
+// draining for 10s+, which reads as lyrics lagging ~10s. Providers
+// are skipped once the budget is spent; the retry timer can try
+// again later.
+static uint32_t lyricsFetchDeadline = 0;
+static bool lyricsBudgetLeft() {
+  return (int32_t)(lyricsFetchDeadline - millis()) > 0;
+}
+
 static void fetchLyrics() {
+  uint32_t fetchStart = millis();
+  lyricsFetchDeadline = fetchStart + 9000;
   lyrics.clear();
   plainLyrics = "";
   lyricsSource = "無歌詞";
   currentLyricIdx = -2;
+  interludeForNextIdx = -999;
+  interludeLastPos = -1;
   lyricsKey = trackKeyOf(track);
   lyricsAttempts++;
   lyricsRetryAt = millis() + 15000;
   if (!track.valid) return;
 
   long dur = (long)(track.durationMs / 1000);
-  Serial.printf("lrclib query: title=%s artist=%s album=%s dur=%ld\n",
+  Serial.printf("lyrics query: title=%s artist=%s album=%s dur=%ld\n",
                 track.title.c_str(), track.artist.c_str(),
                 track.album.c_str(), dur);
-  // Exact signature first.
-  if (lrclibQuery("https://lrclib.net/api/get?track_name=" +
-                      urlEncode(track.title) +
-                      "&artist_name=" + urlEncode(track.artist) +
-                      "&album_name=" + urlEncode(track.album) +
-                      "&duration=" + String(dur),
-                  false)) {
-    return;
-  }
   // Cleaned title (strip " - ..." suffixes streaming apps append,
   // e.g. romanized titles) and first artist only.
   String clean = track.title;
@@ -1378,27 +1905,43 @@ static void fetchLyrics() {
     if (at > 0) artist = artist.substring(0, at);
   }
   artist.trim();
+  // Paxsenix (Apple Music TTML) first: only source with a real
+  // backing-vocal track. Any miss falls through to the chain below.
+  if (paxsenixLyrics(clean, artist)) goto done;
+  // LRCLIB exact signature.
+  if (lyricsBudgetLeft() && lrclibQuery("https://lrclib.net/api/get?track_name=" +
+                      urlEncode(track.title) +
+                      "&artist_name=" + urlEncode(track.artist) +
+                      "&album_name=" + urlEncode(track.album) +
+                      "&duration=" + String(dur),
+                  false)) {
+    return;
+  }
   // Without album: album name mismatches are the usual 404 cause.
-  if (lrclibQuery("https://lrclib.net/api/get?track_name=" +
+  if (lyricsBudgetLeft() && lrclibQuery("https://lrclib.net/api/get?track_name=" +
                       urlEncode(clean) +
                       "&artist_name=" + urlEncode(artist) +
                       "&duration=" + String(dur),
                   false)) {
     return;
   }
-  if (lrclibQuery("https://lrclib.net/api/search?track_name=" +
+  if (lyricsBudgetLeft() && lrclibQuery("https://lrclib.net/api/search?track_name=" +
                       urlEncode(clean) +
                       "&artist_name=" + urlEncode(artist),
                   true)) {
     return;
   }
-  if (lrclibQuery("https://lrclib.net/api/search?q=" + urlEncode(clean),
+  if (lyricsBudgetLeft() && lrclibQuery("https://lrclib.net/api/search?q=" + urlEncode(clean),
                   true)) {
     return;
   }
   // LRCLIB missed: fall back to NetEase, then Kugou (synced only).
-  if (netEaseLyrics(clean, artist)) return;
-  kugouLyrics(clean, artist);
+  if (lyricsBudgetLeft() && netEaseLyrics(clean, artist)) goto done;
+  if (lyricsBudgetLeft()) kugouLyrics(clean, artist);
+done:
+  lastLyricsFetchMs = millis() - fetchStart;
+  Serial.printf("lyrics fetch: %u ms, source %s\n",
+                (unsigned)lastLyricsFetchMs, lyricsSource.c_str());
 }
 
 static void failSnapshot(const String& why) {
@@ -1451,15 +1994,71 @@ static void applySnapshot(JsonDocument& doc, uint32_t requestStart,
   track.isPlaying = chosen["isPlaying"] | false;
   track.polledAt = millis();
   track.timestampMs = doc["timestampMs"] | 0LL;
-  if (track.timestampMs > 0) {
-    // Anchor progress to the snapshot's own timestamp, not to when
-    // the response finished arriving. The snapshot was taken
-    // somewhere between request start and now; the midpoint is the
-    // best estimate of the clock offset. For SSE pushes requestStart
-    // is the receipt time (push delay is small).
-    int64_t midpoint = (int64_t)((requestStart + track.polledAt) / 2);
-    serverOffsetMs = track.timestampMs - midpoint;
+  if (track.timestampMs > 0 && !viaSse) {
+    // Poll: the snapshot was taken somewhere between request start
+    // and receipt; the midpoint estimates the clock offset with
+    // uncertainty = RTT/2. Keep only the best (lowest-RTT) sample:
+    // recomputing the offset from every snapshot would absorb the
+    // snapshot's own age into the offset, making the position
+    // start counting from receipt time and lagging lyrics by the
+    // server's check interval. A stale sample (>10 min) is
+    // refreshed regardless, to track clock drift.
+    uint32_t rtt = track.polledAt - requestStart;
+    // A sample with a multi-second RTT has seconds of midpoint
+    // uncertainty and would bake that error into every lyric line;
+    // only trust it when nothing better exists yet.
+    if ((rtt <= 2000 || !serverOffsetValid) &&
+        (!serverOffsetValid || serverOffsetFromEpoch ||
+        rtt <= serverOffsetRttMs ||
+        millis() - serverOffsetAt > 600000)) {
+      int64_t midpoint = (int64_t)requestStart + rtt / 2;
+      serverOffsetMs = track.timestampMs - midpoint;
+      serverOffsetValid = true;
+      serverOffsetFromEpoch = false;
+      serverOffsetRttMs = rtt;
+      serverOffsetAt = millis();
+      Serial.printf("clock offset: %lld ms (poll rtt %u ms)\n",
+                    (long long)serverOffsetMs, (unsigned)rtt);
+    }
+  } else if (track.timestampMs > 0 && !serverOffsetValid &&
+             clockValid()) {
+    // SSE push with no poll sample yet: the push delay is unknown,
+    // so receipt time must NOT be used to derive the offset (that
+    // cancels the snapshot age and lyrics lag). Both clocks are
+    // NTP-synced, so the device epoch clock is a sane stopgap
+    // until a calibration poll refines it (see musicLoop).
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    int64_t epochMs = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    serverOffsetMs = epochMs - (int64_t)millis();
     serverOffsetValid = true;
+    serverOffsetFromEpoch = true;
+    serverOffsetAt = millis();
+    Serial.printf("clock offset: %lld ms (epoch estimate)\n",
+                  (long long)serverOffsetMs);
+  }
+  // SSE with a valid offset: keep it. interpolatedPosition() then
+  // adds the snapshot's true age (now - timestampMs), so lyrics
+  // track the phone instead of restarting at receipt time.
+  if (track.timestampMs > 0 && serverOffsetValid) {
+    int64_t age = (int64_t)millis() + serverOffsetMs - track.timestampMs;
+    if (serverOffsetFromEpoch && (age > 30000 || age < -30000)) {
+      // Device epoch clock disagrees wildly with the phone (RTC
+      // drift / NTP not yet synced): trusting it would shift
+      // lyrics by that whole error. Drop it; receipt-time
+      // interpolation plus a calibration poll is safer.
+      Serial.printf("clock offset: epoch estimate rejected, age %lld ms\n",
+                    (long long)age);
+      serverOffsetValid = false;
+      serverOffsetFromEpoch = false;
+      lastSnapshotAgeMs = -1;
+    } else {
+      lastSnapshotAgeMs = age;
+      if (viaSse) {
+        Serial.printf("sse: snapshot age %lld ms%s\n", (long long)age,
+                      serverOffsetFromEpoch ? " (epoch offset)" : "");
+      }
+    }
   }
 }
 
@@ -1475,7 +2074,7 @@ static void pollMusic() {
     return;
   }
   HTTPClient http;
-  http.setTimeout(8000);
+  http.setTimeout(4000);
   http.setReuse(false);
   static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
   http.collectHeaders(kHeaders, 2);
@@ -1524,7 +2123,12 @@ static int64_t interpolatedPosition() {
   int64_t pos = track.positionMs;
   if (track.isPlaying) {
     if (serverOffsetValid && track.timestampMs > 0) {
-      pos += (int64_t)millis() + serverOffsetMs - track.timestampMs;
+      // Snapshot age at receipt plus elapsed since; grows for the
+      // whole song under change-only SSE, which is correct. A
+      // negative age means offset error - clamp it away.
+      int64_t age = (int64_t)millis() + serverOffsetMs -
+                    track.timestampMs;
+      if (age > 0) pos += age;
     } else {
       pos += (int64_t)(millis() - track.polledAt);
     }
@@ -1603,11 +2207,27 @@ static void drawMusicStatic() {
 // Seconds until the next lyric line when in a long interlude gap
 // (>5s, including before the first line), else -1. The current line
 // gets a 4s grace period so a long held line is not replaced at once.
+// Once a countdown starts for a gap it persists until the next
+// line, instead of vanishing when the remainder drops under 5s.
 static int interludeCountdown(int64_t pos, int idx) {
-  if (lyrics.empty() || idx + 1 >= (int)lyrics.size()) return -1;
+  if (lyrics.empty() || idx + 1 >= (int)lyrics.size()) {
+    interludeForNextIdx = -999;
+    return -1;
+  }
+  // A backward seek invalidates a latched countdown.
+  if (interludeLastPos >= 0 && pos < interludeLastPos - 1000)
+    interludeForNextIdx = -999;
+  interludeLastPos = pos;
   int64_t gap = (int64_t)lyrics[idx + 1].timeMs - pos;
+  if (gap <= 0) {
+    interludeForNextIdx = -999;
+    return -1;
+  }
+  if (interludeForNextIdx == idx + 1)
+    return (int)((gap + 999) / 1000);  // latched: count down to 1
   if (gap <= 5000) return -1;
   if (idx >= 0 && pos - lyrics[idx].timeMs < 4000) return -1;
+  interludeForNextIdx = idx + 1;
   return (int)((gap + 999) / 1000);
 }
 
@@ -1639,12 +2259,24 @@ static void drawLyrics() {
     String next = (idx + 1 < (int)lyrics.size()) ? lyrics[idx + 1].text : String("");
     int countdown = interludeCountdown(pos, idx);
     lastCountdownSec = countdown;
+    String backing =
+        (countdown < 0 && idx >= 0) ? lyrics[idx].backing : String("");
     if (countdown >= 0) {
       drawWrapped(String("間奏 ") + String(countdown) + " 秒", TEXT_X, 66, TEXT_W,
                   16, 0xFEA0, 2);
     } else {
       String cur = idx >= 0 ? lyrics[idx].text : String("...");
       drawWrapped(cur, TEXT_X, 66, TEXT_W, 16, 0xFEA0, 2);
+      if (backing.length()) {
+        // Backing vocals: small dim line under the main lyric,
+        // centered. A one-line main lyric leaves room for the
+        // next-line preview too; a two-line main lyric gives the
+        // preview slot to the backing line.
+        int curLines = countWrappedLines(cur, TEXT_W, 16, 2);
+        int by = curLines >= 2 ? 106 : 88;
+        drawWrapped(backing, TEXT_X, by, TEXT_W, 12, 0xBDF7, 1, true);
+        if (curLines >= 2) next = "";
+      }
     }
     if (next.length()) drawWrapped(next, TEXT_X, 106, TEXT_W, 12, 0x8410, 1);
   } else if (plainLyrics.length()) {
@@ -1679,9 +2311,14 @@ static void drawFullscreenLyrics() {
                      ? String("間奏 ") + String(countdown) + " 秒"
                      : (idx >= 0 ? lyrics[idx].text : String("..."));
     int lines = countWrappedLines(cur, w, 16, 4);
-    int y = (108 - lines * 19) / 2;
+    String backing =
+        (countdown < 0 && idx >= 0) ? lyrics[idx].backing : String("");
+    int blockH = lines * 19 + (backing.length() ? 17 : 0);
+    int y = (108 - blockH) / 2;
     if (y < 6) y = 6;
     drawWrapped(cur, x, y, w, 16, 0xFEA0, 4, true);
+    if (backing.length())
+      drawWrapped(backing, x, y + lines * 19 + 2, w, 12, 0xBDF7, 1, true);
     if (next.length()) drawWrapped(next, x, 112, w, 12, 0x8410, 1, true);
   } else if (plainLyrics.length()) {
     currentLyricIdx = -1;
@@ -1741,6 +2378,7 @@ static int menuBoxY() { return (SCREEN_H - MENU_BOX_H) / 2; }
 // Connection method for the status line (music wording; the BLE
 // menu passes its own label).
 static String connectionLabel() {
+  if (cfg.wifiOff) return "WiFi 已關閉";
   if (apMode) return "設定 AP";
   if (WiFi.status() != WL_CONNECTED) return "WiFi 未連線";
   String ssid = WiFi.SSID();
@@ -1802,6 +2440,23 @@ static void drawMenuStatusLine(const String& conn) {
   d.drawString(batt, boxX + MENU_BOX_W - 6, boxY + 15);
   d.setTextDatum(top_left);
   String left = "歌詞：" + lyricsSource + " · " + conn;
+  // Diagnostics readable without serial: snapshot age at receipt
+  // (transport/server delay) + last lyrics-fetch blocking time.
+  if (lastSnapshotAgeMs >= 0) {
+    char buf[24];
+    snprintf(buf, sizeof(buf), " · 延遲 %.1fs",
+             (double)lastSnapshotAgeMs / 1000.0);
+    left += buf;
+  }
+  if (lastLyricsFetchMs > 0) {
+    char buf[24];
+    snprintf(buf, sizeof(buf), " · 抓詞 %.1fs",
+             (double)lastLyricsFetchMs / 1000.0);
+    left += buf;
+  }
+  left += serverOffsetValid
+              ? (serverOffsetFromEpoch ? " · 時鐘校準" : " · Poll校準")
+              : " · 未校準";
   int regionW = MENU_BOX_W - 12 - d.textWidth(batt) - 6;
   if (left != menuStatusText || regionW != menuStatusRegionW) {
     menuStatusText = left;
@@ -1918,18 +2573,19 @@ static void drawControlMenuHeader() {
 }
 
 static void drawControlMenu() {
-  String labels[9] = {track.isPlaying ? "暫停" : "播放",
-                      "下一首",
-                      "上一首",
-                      String(musicDisplayMode == 0 ? "● " : "") + "一般顯示",
-                      String(musicDisplayMode == 1 ? "● " : "") + "全螢幕歌詞",
-                      String(musicDisplayMode == 2 ? "● " : "") + "全螢幕歌名",
-                      screenTimeoutLabel(),
-                      brightnessLabel(),
-                      "關閉"};
+  String labels[10] = {track.isPlaying ? "暫停" : "播放",
+                       "下一首",
+                       "上一首",
+                       String(musicDisplayMode == 0 ? "● " : "") + "一般顯示",
+                       String(musicDisplayMode == 1 ? "● " : "") + "全螢幕歌詞",
+                       String(musicDisplayMode == 2 ? "● " : "") + "全螢幕歌名",
+                       screenTimeoutLabel(),
+                       brightnessLabel(),
+                       wifiToggleLabel(),
+                       "關閉"};
   drawMenuBox();
   drawControlMenuHeader();
-  drawMenuItems(labels, 9, controlMenuSel, controlMenuScroll);
+  drawMenuItems(labels, 10, controlMenuSel, controlMenuScroll);
 }
 
 static void closeControlMenu() {
@@ -1980,9 +2636,10 @@ static void sendMediaControl(const char* action) {
 
 static void executeControlMenu() {
   int sel = controlMenuSel;
-  if (sel == 6 || sel == 7) {  // cycle in place, menu stays open
+  if (sel >= 6 && sel <= 8) {  // cycle in place, menu stays open
     if (sel == 6) cycleScreenTimeout();
-    else cycleBrightness();
+    else if (sel == 7) cycleBrightness();
+    else cycleWifiToggle();
     controlMenuAt = millis();
     drawControlMenu();
     return;
@@ -1993,17 +2650,18 @@ static void executeControlMenu() {
     return;
   }
   closeControlMenu();
-  if (sel == 8) return;  // 關閉
+  if (sel == 9) return;  // 關閉
   const char* action = sel == 0 ? (track.isPlaying ? "pause" : "play")
                        : sel == 1 ? "next"
                                   : "previous";
   if (sel == 0 && track.valid) {
     // Optimistic flip so progress/lyrics react before the poll lands;
-    // drop the snapshot anchor so interpolation uses local time.
+    // drop the snapshot anchor so interpolation uses local time, but
+    // keep the clock offset estimate for the next snapshot.
     track.positionMs = interpolatedPosition();
     track.isPlaying = !track.isPlaying;
     track.polledAt = millis();
-    serverOffsetValid = false;
+    track.timestampMs = 0;
     drawProgress();
   }
   sendMediaControl(action);
@@ -2396,8 +3054,9 @@ static void musicLoop() {
     if (musicDirty) {
       musicDirty = false;
       drawStatus("音樂模式需要 WiFi",
-                 apMode ? String("連上熱點 ") + AP_SSID + " 設定家裡 WiFi"
-                        : "WiFi 未連線");
+                 cfg.wifiOff ? "WiFi 已關閉（選單可開啟）"
+                 : apMode ? String("連上熱點 ") + AP_SSID + " 設定家裡 WiFi"
+                          : "WiFi 未連線");
     }
     return;
   }
@@ -2420,7 +3079,15 @@ static void musicLoop() {
       (!track.reachable || (track.valid && track.isPlaying))
           ? MUSIC_POLL_MS
           : 5000;
-  if ((wasDirty && !sseUp()) ||
+  // One calibration poll when the clock offset is missing or only
+  // epoch-estimated, even while SSE is up: SSE receipt time cannot
+  // measure the offset, and without a good offset the snapshot age
+  // cannot be compensated (lyrics lag). Throttled to 30s.
+  bool needCalib = track.valid &&
+                   (!serverOffsetValid || serverOffsetFromEpoch) &&
+                   millis() - lastCalibPollAt >= 30000;
+  if (needCalib) lastCalibPollAt = millis();
+  if (needCalib || (wasDirty && !sseUp()) ||
       (fallback && millis() - lastPollAt >= pollInterval)) {
     if (fallback && !sseFallbackLogged) {
       sseFallbackLogged = true;
@@ -2670,7 +3337,8 @@ static void drawBleMenuHeader() {
                boxX + MENU_BOX_W - 6, boxY + 2);
   d.setTextDatum(top_left);
   String conn = String("BLE") + (bleConnected ? " 已連線" : " 等待配對");
-  if (apMode) conn += " · 設定 AP";
+  if (cfg.wifiOff) conn += " · WiFi 已關閉";
+  else if (apMode) conn += " · 設定 AP";
   else if (WiFi.status() == WL_CONNECTED) conn += " · WiFi " + WiFi.SSID();
   else conn += " · WiFi 未連線";
   drawMenuStatusLine(conn);
@@ -2678,14 +3346,15 @@ static void drawBleMenuHeader() {
 }
 
 static void drawBleMenu() {
-  String labels[8];
+  String labels[9];
   for (int i = 0; i < 5; i++) labels[i] = BLE_MENU_LABELS[i];
   labels[5] = screenTimeoutLabel();
   labels[6] = brightnessLabel();
-  labels[7] = "關閉";
+  labels[7] = wifiToggleLabel();
+  labels[8] = "關閉";
   drawMenuBox();
   drawBleMenuHeader();
-  drawMenuItems(labels, 8, bleMenuSel, bleMenuScroll);
+  drawMenuItems(labels, 9, bleMenuSel, bleMenuScroll);
 }
 
 static void openBleMenu() {
@@ -2698,9 +3367,10 @@ static void openBleMenu() {
 
 static void executeBleMenu() {
   int sel = bleMenuSel;
-  if (sel == 5 || sel == 6) {  // cycle in place, menu stays open
+  if (sel >= 5 && sel <= 7) {  // cycle in place, menu stays open
     if (sel == 5) cycleScreenTimeout();
-    else cycleBrightness();
+    else if (sel == 6) cycleBrightness();
+    else cycleWifiToggle();
     bleMenuAt = millis();
     drawBleMenu();
     return;
@@ -2764,9 +3434,16 @@ static int clockMenuScroll = 0;
 static uint32_t clockMenuAt = 0;
 static uint32_t lastClockMenuHeaderAt = 0;
 static int lastClockSecond = -1;     // partial-redraw tracking
+// Sub-pages under the clock (TOTP / weather), opened from its menu.
+static int clockSubPage = 0;  // 0 = clock, 1 = TOTP, 2 = weather
+static bool subPageDirty = true;
+static bool weatherRefreshRequested = false;
+static void openClockSubPage(int page);  // defined below clockLoop
+static void clockSubPageLoop();
 
 // Connection wording without music transport (no SSE/poll here).
 static String clockConnectionLabel() {
+  if (cfg.wifiOff) return "WiFi 已關閉";
   if (apMode) return "設定 AP";
   if (WiFi.status() != WL_CONNECTED) return "WiFi 未連線";
   String ssid = WiFi.SSID();
@@ -2847,10 +3524,11 @@ static void drawClockMenuHeader() {
 }
 
 static void drawClockMenu() {
-  String labels[3] = {screenTimeoutLabel(), brightnessLabel(), "關閉"};
+  String labels[6] = {"TOTP", "天氣", wifiToggleLabel(),
+                      screenTimeoutLabel(), brightnessLabel(), "關閉"};
   drawMenuBox();
   drawClockMenuHeader();
-  drawMenuItems(labels, 3, clockMenuSel, clockMenuScroll);
+  drawMenuItems(labels, 6, clockMenuSel, clockMenuScroll);
 }
 
 static void openClockMenu() {
@@ -2863,8 +3541,14 @@ static void openClockMenu() {
 
 static void executeClockMenu() {
   int sel = clockMenuSel;
-  if (sel == 0 || sel == 1) {  // cycle in place, menu stays open
-    if (sel == 0) cycleScreenTimeout();
+  if (sel == 0 || sel == 1) {  // TOTP / weather sub-page
+    clockMenuOpen = false;
+    openClockSubPage(sel + 1);
+    return;
+  }
+  if (sel >= 2 && sel <= 4) {  // cycle in place, menu stays open
+    if (sel == 2) cycleWifiToggle();
+    else if (sel == 3) cycleScreenTimeout();
     else cycleBrightness();
     clockMenuAt = millis();
     drawClockMenu();
@@ -2877,6 +3561,10 @@ static void executeClockMenu() {
 static void clockLoop() {
   if (uploadActive) return;
   if (screenOff) return;  // page redraws on wake (clockDirty)
+  if (clockSubPage != 0) {
+    clockSubPageLoop();
+    return;
+  }
   if (clockMenuOpen) {
     if (millis() - clockMenuAt >= 5000) {
       clockMenuOpen = false;
@@ -2901,6 +3589,419 @@ static void clockLoop() {
     second = tmv.tm_sec;
   }
   if (second != lastClockSecond) drawClockPage(false);
+}
+
+// ------------------------------------------------- clock sub-pages
+// TOTP and weather live under the clock page (its BtnB menu opens
+// them). BtnA short returns to the clock; BtnB short is the page
+// action (next TOTP account / weather refresh). BtnA long (WiFi
+// menu) and BtnB long (flip) keep working via loop().
+
+// Decode a base32 secret (RFC 4648; spaces/hyphens ignored, case
+// insensitive, padding optional). Returns bytes written, 0 on error.
+static int base32Decode(const String& in, uint8_t* out, int outMax) {
+  int bits = 0, value = 0, n = 0;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == ' ' || c == '-' || c == '=') continue;
+    if (c >= 'a' && c <= 'z') c -= 32;
+    int v;
+    if (c >= 'A' && c <= 'Z') v = c - 'A';
+    else if (c >= '2' && c <= '7') v = c - '2' + 26;
+    else return 0;
+    value = (value << 5) | v;
+    bits += 5;
+    if (bits >= 8) {
+      if (n >= outMax) return 0;
+      out[n++] = (uint8_t)(value >> (bits - 8));
+      bits -= 8;
+    }
+  }
+  return n;
+}
+
+// Normalise a user-entered secret for storage; "" when invalid.
+static String normalizeTotpSecret(String s) {
+  s.trim();
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == ' ' || c == '-' || c == '=') continue;
+    if (c >= 'a' && c <= 'z') c -= 32;
+    out += c;
+  }
+  uint8_t key[64];
+  int keyLen = base32Decode(out, key, sizeof(key));
+  return keyLen >= 8 ? out : String("");
+}
+
+// RFC 6238 TOTP, 30s period, 6 digits, HMAC-SHA1 (mbedtls is
+// already linked for TLS). "" when the secret does not decode.
+static String totpCode(const String& secret, time_t now) {
+  uint8_t key[64];
+  int keyLen = base32Decode(secret, key, sizeof(key));
+  if (keyLen <= 0) return "";
+  uint64_t counter = (uint64_t)(now / 30);
+  uint8_t msg[8];
+  for (int i = 7; i >= 0; i--) {
+    msg[i] = (uint8_t)(counter & 0xFF);
+    counter >>= 8;
+  }
+  uint8_t hash[20];
+  const mbedtls_md_info_t* info =
+      mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+  if (!info ||
+      mbedtls_md_hmac(info, key, keyLen, msg, sizeof(msg), hash) != 0) {
+    return "";
+  }
+  int offset = hash[19] & 0x0F;
+  uint32_t binary = ((uint32_t)(hash[offset] & 0x7F) << 24) |
+                    ((uint32_t)hash[offset + 1] << 16) |
+                    ((uint32_t)hash[offset + 2] << 8) |
+                    (uint32_t)hash[offset + 3];
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%06u", (unsigned)(binary % 1000000));
+  return String(buf);
+}
+
+static int totpSel = 0;
+static int lastTotpSecond = -1;
+
+static void drawTotpPage() {
+  auto& d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  drawBattery();
+  if (totpCount == 0) {
+    drawWrapped("TOTP", 8, 18, SCREEN_W - 16, 16, TFT_WHITE, 1, true);
+    drawWrapped("尚未設定帳號\n請在 WebUI 設定頁新增", 8, 52,
+                SCREEN_W - 16, 14, 0xBDF7, 2, true);
+    drawWrapped("BtnA 返回時鐘", 8, 112, SCREEN_W - 16, 12, 0x8410, 1,
+                true);
+    return;
+  }
+  if (totpSel >= totpCount) totpSel = 0;
+  const TotpEntry& e = totpEntries[totpSel];
+  drawWrapped(e.label.length() ? e.label : String("TOTP"), 8, 10,
+              SCREEN_W - 16, 16, TFT_WHITE, 1, true);
+  if (!clockValid()) {
+    drawWrapped("時間未設定\n連 WiFi 同步或 WebUI 設定", 8, 52,
+                SCREEN_W - 16, 14, 0xFEA0, 2, true);
+    drawWrapped("BtnA 返回時鐘", 8, 112, SCREEN_W - 16, 12, 0x8410, 1,
+                true);
+    return;
+  }
+  time_t now = time(nullptr);
+  String code = totpCode(e.secret, now);
+  String shown = code.length() == 6
+                     ? code.substring(0, 3) + " " + code.substring(3)
+                     : String("------");
+  d.setFont(&lgfx::fonts::efontTW_16);
+  d.setTextSize(3);
+  if (d.textWidth(shown) > SCREEN_W - 8) d.setTextSize(2);
+  d.setTextColor(0xFEA0, TFT_BLACK);
+  d.setTextDatum(top_center);
+  d.drawString(shown, SCREEN_W / 2, 38);
+  d.setTextSize(1);
+  int remain = 30 - (int)(now % 30);
+  lastTotpSecond = (int)now;
+  // Countdown bar + seconds; redrawn by the sub-page loop.
+  d.fillRect(20, 96, SCREEN_W - 40, 6, 0x2104);
+  d.fillRect(20, 96, (SCREEN_W - 40) * remain / 30, 6, 0x07E0);
+  d.setFont(&lgfx::fonts::efontTW_12);
+  d.setTextColor(0xBDF7, TFT_BLACK);
+  String foot = String(remain) + " 秒後更新";
+  if (totpCount > 1) {
+    foot += " · " + String(totpSel + 1) + "/" + String(totpCount) +
+            "（BtnB 切換）";
+  }
+  d.drawString(foot, SCREEN_W / 2, 108);
+  d.setTextDatum(top_left);
+}
+
+// Weather: county forecast scraped from the CWA public website
+// (no API key - user rule; the OpenData API needs one). Location
+// is municipality-level only, chosen in the WebUI. Last result is
+// cached in NVS so the page works offline with an age label.
+struct CountyInfo {
+  const char* name;
+  const char* cid;  // CWA County.html?CID= code
+};
+static const CountyInfo kCounties[] = {
+    {"基隆市", "10017"}, {"臺北市", "63"},    {"新北市", "65"},
+    {"桃園市", "68"},    {"新竹縣", "10004"}, {"新竹市", "10018"},
+    {"苗栗縣", "10005"}, {"臺中市", "66"},    {"彰化縣", "10007"},
+    {"南投縣", "10008"}, {"雲林縣", "10009"}, {"嘉義縣", "10010"},
+    {"嘉義市", "10020"}, {"臺南市", "67"},    {"高雄市", "64"},
+    {"屏東縣", "10013"}, {"宜蘭縣", "10002"}, {"花蓮縣", "10015"},
+    {"臺東縣", "10014"}, {"澎湖縣", "10016"}, {"金門縣", "09020"},
+    {"連江縣", "09007"},
+};
+static const int kCountyCount =
+    sizeof(kCounties) / sizeof(kCounties[0]);
+
+struct WeatherCache {
+  bool ok = false;
+  uint8_t county = 0xFF;
+  String condition;
+  int tempMin = 0, tempMax = 0;
+  int rainChance = -1;   // -1 = not reported
+  String period;         // forecast period label from CWA
+  time_t fetchedAt = 0;  // device time of fetch (0 = unknown)
+};
+static WeatherCache weatherCache;
+static bool weatherCacheLoaded = false;
+static String weatherError;
+
+static void loadWeatherCache() {
+  if (weatherCacheLoaded) return;
+  weatherCacheLoaded = true;
+  prefs.begin("aiixi-clip", true);
+  weatherCache.county = prefs.getUChar("wx_c_county", 0xFF);
+  weatherCache.condition = prefs.getString("wx_c_cond", "");
+  weatherCache.tempMin = prefs.getInt("wx_c_tmin", 0);
+  weatherCache.tempMax = prefs.getInt("wx_c_tmax", 0);
+  weatherCache.rainChance = prefs.getInt("wx_c_pop", -1);
+  weatherCache.period = prefs.getString("wx_c_period", "");
+  weatherCache.fetchedAt = (time_t)prefs.getULong64("wx_c_at", 0);
+  prefs.end();
+  weatherCache.ok = weatherCache.condition.length() > 0;
+}
+
+static void saveWeatherCache() {
+  prefs.begin("aiixi-clip", false);
+  prefs.putUChar("wx_c_county", weatherCache.county);
+  prefs.putString("wx_c_cond", weatherCache.condition);
+  prefs.putInt("wx_c_tmin", weatherCache.tempMin);
+  prefs.putInt("wx_c_tmax", weatherCache.tempMax);
+  prefs.putInt("wx_c_pop", weatherCache.rainChance);
+  prefs.putString("wx_c_period", weatherCache.period);
+  prefs.putULong64("wx_c_at", (uint64_t)weatherCache.fetchedAt);
+  prefs.end();
+}
+
+static bool fetchWeather();  // defined just below drawWeatherPage
+
+static String weatherAgeLabel() {
+  if (!clockValid() || weatherCache.fetchedAt <= 0) return "快取資料";
+  long ageMin = (long)((time(nullptr) - weatherCache.fetchedAt) / 60);
+  if (ageMin < 1) return "剛更新";
+  if (ageMin < 60) return String(ageMin) + " 分鐘前更新";
+  if (ageMin < 60 * 24) return String(ageMin / 60) + " 小時前更新";
+  return String(ageMin / (60 * 24)) + " 天前更新";
+}
+
+static void drawWeatherPage() {
+  auto& d = M5.Display;
+  d.fillScreen(TFT_BLACK);
+  drawBattery();
+  const char* countyName =
+      kCounties[cfg.weatherCounty < kCountyCount ? cfg.weatherCounty
+                                                 : 13]
+          .name;
+  drawWrapped(String(countyName) + " 天氣", 8, 8, SCREEN_W - 16, 16,
+              TFT_WHITE, 1, true);
+  bool haveCache = weatherCache.ok &&
+                   weatherCache.county == cfg.weatherCounty;
+  if (!haveCache) {
+    drawWrapped(weatherError.length() ? weatherError
+                                      : String("尚無天氣資料"),
+                8, 48, SCREEN_W - 16, 14, 0xFEA0, 2, true);
+    drawWrapped(cfg.wifiOff ? "WiFi 已關閉（選單可開啟）"
+                            : "BtnB 重新抓取 · BtnA 返回",
+                8, 104, SCREEN_W - 16, 12, 0x8410, 1, true);
+    return;
+  }
+  drawWrapped(weatherCache.condition, 8, 34, SCREEN_W - 16, 16,
+              0xFEA0, 1, true);
+  char buf[48];
+  snprintf(buf, sizeof(buf), "%d ~ %d °C", weatherCache.tempMin,
+           weatherCache.tempMax);
+  d.setFont(&lgfx::fonts::efontTW_16);
+  d.setTextSize(2);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.setTextDatum(top_center);
+  d.drawString(buf, SCREEN_W / 2, 58);
+  d.setTextSize(1);
+  String detail;
+  if (weatherCache.rainChance >= 0)
+    detail = "降雨機率 " + String(weatherCache.rainChance) + "%";
+  if (weatherCache.period.length()) {
+    if (detail.length()) detail += " · ";
+    detail += weatherCache.period;
+  }
+  drawWrapped(detail, 8, 92, SCREEN_W - 16, 12, 0xBDF7, 1, true);
+  String foot = weatherAgeLabel();
+  if (weatherError.length()) foot += "（更新失敗）";
+  foot += " · BtnB 更新";
+  drawWrapped(foot, 8, 112, SCREEN_W - 16, 12, 0x8410, 1, true);
+  d.setTextDatum(top_left);
+}
+
+// First integer at/after pos, or -1. Stops scanning after limit
+// bytes so a missing number cannot run into the next sentence.
+static int scanInt(const String& s, int pos, int limit) {
+  int end = min((int)s.length(), pos + limit);
+  for (int i = pos; i < end; i++) {
+    char c = s[i];
+    if (c >= '0' && c <= '9') {
+      int v = 0;
+      while (i < end && s[i] >= '0' && s[i] <= '9') {
+        v = v * 10 + (s[i] - '0');
+        i++;
+      }
+      return v;
+    }
+  }
+  return -1;
+}
+
+// Fetch the CWA public county helper file (the data behind
+// County.html, no API key): var W50_County = { '67': { Title,
+// Content:[...], DataTime }, ... }. Condition/temps/rain chance
+// live inside the Content[0] sentence, so they are scanned out of
+// the text. TLS certificate validation is skipped, same as the
+// lyrics fetch (no root CA store on device). The file is ~30KB;
+// stream it and keep only this county's entry.
+static bool fetchWeather() {
+  uint8_t county =
+      cfg.weatherCounty < kCountyCount ? cfg.weatherCounty : 13;
+  String marker = String("'") + kCounties[county].cid + "':";
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(6000);
+  http.setUserAgent("Aiixi-clip/1.0 (M5StickC Plus2 DIY display)");
+  static const char* kHeaders[] = {"Transfer-Encoding", "Content-Length"};
+  http.collectHeaders(kHeaders, 2);
+  if (!http.begin(client,
+                  "https://www.cwa.gov.tw/Data/js/fcst/W50_Data.js")) {
+    weatherError = "連線失敗";
+    return false;
+  }
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("weather: HTTP %d\n", code);
+    weatherError = "抓取失敗 (" + String(code) + ")";
+    http.end();
+    return false;
+  }
+  bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
+  HttpBodyStream body(http.getStreamPtr(), chunked, http.getSize());
+  String entry;
+  entry.reserve(3072);
+  int matched = 0;
+  int c;
+  while ((c = body.read()) >= 0) {
+    if (entry.length() == 0) {
+      if (c == marker[matched]) {
+        if (++matched == (int)marker.length()) entry = marker;
+      } else {
+        matched = c == marker[0] ? 1 : 0;
+      }
+    } else {
+      entry += (char)c;
+      if (entry.length() >= 3072) break;
+      // Entry ends at the next county key; DataTime is last field.
+      if (entry.indexOf("DataTime") > 0 &&
+          entry.indexOf("}", entry.indexOf("DataTime")) > 0)
+        break;
+    }
+  }
+  http.end();
+  if (entry.length() == 0) {
+    Serial.println("weather: county entry not found");
+    weatherError = "解析失敗";
+    return false;
+  }
+  auto quotedAfter = [&](const char* key) -> String {
+    int p = entry.indexOf(key);
+    if (p < 0) return "";
+    int q1 = entry.indexOf('\'', p + strlen(key));
+    if (q1 < 0) return "";
+    int q2 = entry.indexOf('\'', q1 + 1);
+    if (q2 < 0) return "";
+    return entry.substring(q1 + 1, q2);
+  };
+  String title = quotedAfter("Title:");
+  String sentence = quotedAfter("Content:[");
+  String dataTime = quotedAfter("DataTime:");
+  if (title.isEmpty() && sentence.isEmpty()) {
+    Serial.println("weather: empty entry");
+    weatherError = "解析失敗";
+    return false;
+  }
+  int tmin = -1, tmax = -1, pop = -1;
+  int tp = sentence.indexOf("氣溫");
+  if (tp < 0) tp = sentence.indexOf("溫度");
+  if (tp >= 0) {
+    tmin = scanInt(sentence, tp, 30);
+    int zp = sentence.indexOf("至", tp);
+    if (zp >= 0) tmax = scanInt(sentence, zp, 15);
+  }
+  int pp = sentence.indexOf("降雨機率");
+  if (pp >= 0) pop = scanInt(sentence, pp, 30);
+  weatherCache.ok = true;
+  weatherCache.county = county;
+  weatherCache.condition = title.length() ? title : sentence;
+  weatherCache.tempMin = tmin >= 0 ? tmin : 0;
+  weatherCache.tempMax = tmax >= 0 ? tmax : weatherCache.tempMin;
+  weatherCache.rainChance = pop;
+  weatherCache.period =
+      dataTime.length() ? "氣象署 " + dataTime : String("");
+  weatherCache.fetchedAt = clockValid() ? time(nullptr) : 0;
+  saveWeatherCache();
+  Serial.printf("weather: %s %d-%dC pop %d (%s)\n",
+                kCounties[county].name, weatherCache.tempMin,
+                weatherCache.tempMax, pop, dataTime.c_str());
+  return true;
+}
+
+static void openClockSubPage(int page) {
+  clockSubPage = page;
+  subPageDirty = true;
+  lastTotpSecond = -1;
+  if (page == 2) {
+    loadWeatherCache();
+    // Refresh on entry when the cache is missing, for another
+    // county, or older than 30 minutes.
+    bool stale = !weatherCache.ok ||
+                 weatherCache.county != cfg.weatherCounty ||
+                 !clockValid() || weatherCache.fetchedAt <= 0 ||
+                 time(nullptr) - weatherCache.fetchedAt > 30 * 60;
+    if (stale && !cfg.wifiOff && WiFi.status() == WL_CONNECTED) {
+      weatherRefreshRequested = true;
+    }
+  }
+}
+
+static void clockSubPageLoop() {
+  if (clockSubPage == 1) {
+    int second = clockValid() ? (int)time(nullptr) : -1;
+    if (subPageDirty || second != lastTotpSecond) {
+      subPageDirty = false;
+      drawTotpPage();
+    }
+    return;
+  }
+  // Weather page.
+  if (weatherRefreshRequested) {
+    weatherRefreshRequested = false;
+    if (cfg.wifiOff || WiFi.status() != WL_CONNECTED) {
+      weatherError = cfg.wifiOff ? "WiFi 已關閉" : "WiFi 未連線";
+    } else {
+      drawStatus("天氣更新中…", kCounties[cfg.weatherCounty].name);
+      if (fetchWeather()) {
+        weatherError = "";
+      } else if (!weatherError.length()) {
+        weatherError = "抓取失敗";
+      }
+    }
+    subPageDirty = true;
+  }
+  if (subPageDirty) {
+    subPageDirty = false;
+    drawWeatherPage();
+  }
 }
 
 // ---------------------------------------------------------------- web UI
@@ -3689,6 +4790,15 @@ static void handleRoot() {
                  : cfg.mode == 3 ? "時鐘"
                                  : "GIF / 照片") +
           "（BtnA 短按切換）</p>";
+  // WiFi state only - no off switch here (it would lock the user
+  // out of this page); the toggle lives in the device menus.
+  html += "<p>WiFi 狀態：" +
+          String(cfg.wifiOff ? "已關閉（在裝置選單開啟）"
+                 : apMode    ? "設定熱點模式"
+                 : WiFi.status() == WL_CONNECTED
+                     ? "已連線 " + htmlEscape(WiFi.SSID())
+                     : "未連線") +
+          "</p>";
   html += "<form method=\"POST\" action=\"/save\">";
   html += "<p>WiFi 最多 5 組，依順序嘗試連線，SSID 留空表示不用該組。"
           "類型選「手機熱點」時，media_control 改連手機本身（熱點 gateway）；"
@@ -3734,6 +4844,14 @@ static void handleRoot() {
   html += String("<option value=\"3\"") +
           (cfg.rotation == 3 ? " selected" : "") + ">翻轉 180°</option>";
   html += "</select>";
+  html += "<label>天氣縣市（時鐘選單「天氣」，資料來源中央氣象署）</label>"
+          "<select name=\"weather_county\">";
+  for (int i = 0; i < kCountyCount; i++) {
+    html += String("<option value=\"") + String(i) + "\"" +
+            (cfg.weatherCounty == i ? " selected" : "") + ">" +
+            kCounties[i].name + "</option>";
+  }
+  html += "</select>";
   html += "<label>WebUI 密碼（留空 = 不設密碼；帳號固定 admin）</label>"
           "<div class=\"pw\"><input name=\"web_pass\" type=\"password\" value=\"" +
           htmlEscape(cfg.webPassword) +
@@ -3753,6 +4871,26 @@ static void handleRoot() {
           "<script>function fillNow(b){var d=new Date();"
           "d.setMinutes(d.getMinutes()-d.getTimezoneOffset());"
           "b.form.datetime.value=d.toISOString().slice(0,19);}</script>";
+  // TOTP management: labels only, secrets are never echoed back.
+  html += "<h2>TOTP 驗證碼</h2>"
+          "<p>時鐘選單「TOTP」顯示 6 位驗證碼（30 秒更新），最多 5 組。"
+          "金鑰只存在裝置 NVS（明文），裝置遺失等於驗證碼外洩；"
+          "清除裝置前請先自行備份金鑰。</p><ul>";
+  if (totpCount == 0) html += "<li>（尚未設定）</li>";
+  for (int i = 0; i < totpCount; i++) {
+    html += "<li>" + htmlEscape(totpEntries[i].label) +
+            "（已設定） <a href=\"/totp/delete?i=" + String(i) +
+            "\">刪除</a></li>";
+  }
+  html += "</ul>";
+  if (totpCount < MAX_TOTP) {
+    html += "<form method=\"POST\" action=\"/totp/add\">"
+            "<label>名稱</label><input name=\"totp_label\">"
+            "<label>金鑰（base32）</label><div class=\"pw\">"
+            "<input name=\"totp_secret\" type=\"password\">"
+            "<button type=\"button\" onclick=\"togglePw(this)\">顯示</button></div>"
+            "<button type=\"submit\">新增 TOTP</button></form>";
+  }
   html += "<h2>上傳 GIF / 照片</h2>"
           "<form id=\"upform\" method=\"POST\" action=\"/upload\" enctype=\"multipart/form-data\">"
           "<input type=\"file\" id=\"upfile\" name=\"file\" accept=\".gif,.jpg,.jpeg,.png,.webp\">"
@@ -3841,6 +4979,10 @@ static void handleSave() {
         (t == 30 || t == 60 || t == 180 || t == 300) ? t : 0;
   }
   cfg.rotation = server.arg("rotation") == "3" ? 3 : 1;
+  {
+    int c = server.arg("weather_county").toInt();
+    if (c >= 0 && c < kCountyCount) cfg.weatherCounty = (uint8_t)c;
+  }
   saveConfig();
   server.send(200, "text/html; charset=utf-8",
               "<meta charset=\"utf-8\"><p>已儲存，重新開機中…</p>");
@@ -3938,6 +5080,45 @@ static void handleSetTime() {
   server.send(303, "text/plain", "");
 }
 
+// TOTP add/delete. The secret is validated (base32, >= 8 bytes
+// decoded) and stored normalised; it is never sent back to the
+// browser - the settings page lists labels + 已設定 only.
+static void handleTotpAdd() {
+  if (!requireAuth()) return;
+  String label = server.arg("totp_label");
+  label.trim();
+  String secret = normalizeTotpSecret(server.arg("totp_secret"));
+  if (label.isEmpty() || secret.isEmpty() || totpCount >= MAX_TOTP) {
+    server.send(400, "text/html; charset=utf-8",
+                "<meta charset=\"utf-8\"><p>名稱或金鑰格式不正確"
+                "（金鑰需為 base32），或已達 5 組上限。</p>"
+                "<p><a href=\"/\">回設定頁</a></p>");
+    return;
+  }
+  totpEntries[totpCount].label = label;
+  totpEntries[totpCount].secret = secret;
+  totpCount++;
+  saveTotpEntries();
+  Serial.printf("totp: added account (%d total)\n", totpCount);
+  server.sendHeader("Location", "/");
+  server.send(303, "text/plain", "");
+}
+
+static void handleTotpDelete() {
+  if (!requireAuth()) return;
+  int i = server.arg("i").toInt();
+  if (i >= 0 && i < totpCount) {
+    for (int j = i; j + 1 < totpCount; j++) totpEntries[j] = totpEntries[j + 1];
+    totpCount--;
+    totpEntries[totpCount].label = "";
+    totpEntries[totpCount].secret = "";
+    saveTotpEntries();
+    Serial.printf("totp: deleted account (%d left)\n", totpCount);
+  }
+  server.sendHeader("Location", "/");
+  server.send(303, "text/plain", "");
+}
+
 static void handleDelete() {
   if (!requireAuth()) return;
   String name = sanitizeFilename(server.arg("name"));
@@ -3960,6 +5141,8 @@ static void startWebServer() {
             handleUploadData);
   server.on("/delete", HTTP_GET, handleDelete);
   server.on("/time", HTTP_POST, handleSetTime);
+  server.on("/totp/add", HTTP_POST, handleTotpAdd);
+  server.on("/totp/delete", HTTP_GET, handleTotpDelete);
   server.onNotFound([]() {
     if (!requireAuth()) return;
     server.sendHeader("Location", "/");
@@ -4023,7 +5206,7 @@ static bool connectSta() {
 // Runtime reconnect: if WiFi drops (left home, hotspot toggled),
 // cycle through the configured profiles without blocking the loop.
 static void wifiReconnectLoop() {
-  if (apMode) return;
+  if (apMode || cfg.wifiOff) return;
   static uint32_t lastAttemptAt = 0;
   static int nextProfile = 0;
   if (WiFi.status() == WL_CONNECTED) {
@@ -4070,6 +5253,49 @@ static void startAp() {
   apMode = true;
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASSWORD);
+}
+
+// WiFi on/off toggle. Off: radio fully off, no reconnect, no AP,
+// mDNS/SSE stopped; GIF/BLE/clock/TOTP keep working, weather shows
+// its cache. On: normal profile connect flow, AP fallback if all
+// profiles fail. Persisted; boot respects it (BtnB held at boot
+// forces the config AP and clears it - the recovery path).
+static void setWifiOff(bool off) {
+  if (off == cfg.wifiOff && (off || WiFi.status() == WL_CONNECTED ||
+                             apMode)) {
+    // Still allow re-running "on" while disconnected below.
+    if (off) return;
+  }
+  cfg.wifiOff = off;
+  prefs.begin("aiixi-clip", false);
+  prefs.putBool("wifi_off", off);
+  prefs.end();
+  mediaDirty = true;
+  musicDirty = true;
+  bleDirty = true;
+  clockDirty = true;
+  subPageDirty = true;
+  drawnTrackKey = "";
+  if (off) {
+    sseDisconnect("wifi off", false);
+    MDNS.end();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    apMode = false;
+    connectedProfile = -1;
+    Serial.println("wifi: off (menu toggle)");
+    return;
+  }
+  Serial.println("wifi: on (menu toggle), connecting");
+  drawStatus("WiFi 連線中…", "");
+  if (connectSta()) {
+    apMode = false;
+  } else {
+    startAp();
+    drawStatus("設定模式",
+               String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
+    delay(800);
+  }
 }
 
 // --------------------------------------------------------- WiFi menu
@@ -4126,6 +5352,7 @@ static void closeWifiMenu() {
   musicDirty = true;
   bleDirty = true;
   clockDirty = true;
+  subPageDirty = true;
   drawnTrackKey = "";
 }
 
@@ -4154,6 +5381,12 @@ static void executeWifiMenu() {
   }
   int previous = connectedProfile;
   bool wasAp = apMode;
+  if (cfg.wifiOff) {  // picking a profile re-enables WiFi
+    cfg.wifiOff = false;
+    prefs.begin("aiixi-clip", false);
+    prefs.putBool("wifi_off", false);
+    prefs.end();
+  }
   drawStatus("WiFi 連線中…", cfg.wifi[profile].ssid);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);
@@ -4206,13 +5439,26 @@ void setup() {
   M5.update();
   bool forceAp = M5.BtnB.isPressed();
 
-  drawStatus("Aiixi-clip", forceAp ? "設定模式" : "連線中…");
+  if (forceAp && cfg.wifiOff) {
+    // Recovery path: forced config AP also clears the WiFi-off
+    // toggle, so the device can never be locked out of its WebUI.
+    cfg.wifiOff = false;
+    prefs.begin("aiixi-clip", false);
+    prefs.putBool("wifi_off", false);
+    prefs.end();
+    Serial.println("wifi: off cleared by forced config AP");
+  }
+  drawStatus("Aiixi-clip",
+             forceAp ? "設定模式" : cfg.wifiOff ? "WiFi 已關閉" : "連線中…");
   // Booting into BLE mode stays fully offline: no WiFi attempt, no
   // config AP. BtnB held at boot still forces the config AP.
-  if (forceAp || (cfg.mode != 2 && !connectSta())) {
+  // WiFi toggled off also boots offline with the radio off.
+  if (forceAp || (!cfg.wifiOff && cfg.mode != 2 && !connectSta())) {
     startAp();
     drawStatus("設定模式",
                String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
+  } else if (cfg.wifiOff) {
+    WiFi.mode(WIFI_OFF);
   }
   startWebServer();
   mediaDirty = true;
@@ -4236,6 +5482,7 @@ static void toggleRotation() {
   clockMenuOpen = false;
   bleDirty = true;
   clockDirty = true;
+  subPageDirty = true;
   closeGif();
   mediaDirty = true;
   musicDirty = true;
@@ -4257,6 +5504,7 @@ static void wakeScreen() {
   musicDirty = true;
   bleDirty = true;
   clockDirty = true;
+  subPageDirty = true;
   drawnTrackKey = "";
   lastActivityAt = millis();
   Serial.println("display: wake");
@@ -4308,7 +5556,7 @@ void loop() {
     }
   } else if (controlMenuOpen) {
     if (M5.BtnB.wasClicked()) {
-      controlMenuSel = (controlMenuSel + 1) % 9;
+      controlMenuSel = (controlMenuSel + 1) % 10;
       controlMenuAt = millis();
       drawControlMenu();
     } else if (M5.BtnA.wasClicked()) {
@@ -4316,7 +5564,7 @@ void loop() {
     }
   } else if (bleMenuOpen) {
     if (M5.BtnB.wasClicked()) {
-      bleMenuSel = (bleMenuSel + 1) % 8;
+      bleMenuSel = (bleMenuSel + 1) % 9;
       bleMenuAt = millis();
       drawBleMenu();
     } else if (M5.BtnA.wasClicked()) {
@@ -4324,16 +5572,34 @@ void loop() {
     }
   } else if (clockMenuOpen) {
     if (M5.BtnB.wasClicked()) {
-      clockMenuSel = (clockMenuSel + 1) % 3;
+      clockMenuSel = (clockMenuSel + 1) % 6;
       clockMenuAt = millis();
       drawClockMenu();
     } else if (M5.BtnA.wasClicked()) {
       executeClockMenu();
     }
+  } else if (clockSubPage != 0 && cfg.mode == 3) {
+    // Sub-page: BtnA short returns to the clock (never cycles the
+    // mode); BtnB short is the page action. Long presses above
+    // (BtnB flip) and below (BtnA WiFi menu) are unchanged.
+    if (M5.BtnA.wasClicked()) {
+      clockSubPage = 0;
+      clockDirty = true;
+    } else if (M5.BtnB.wasClicked()) {
+      if (clockSubPage == 1 && totpCount > 1) {
+        totpSel = (totpSel + 1) % totpCount;
+        subPageDirty = true;
+      } else if (clockSubPage == 2) {
+        weatherRefreshRequested = true;
+      }
+    } else if (M5.BtnA.wasHold()) {
+      openWifiMenu();
+    }
   } else if (M5.BtnA.wasHold()) {
     openWifiMenu();
   } else if (M5.BtnA.wasClicked()) {
     cfg.mode = (cfg.mode + 1) % 4;  // GIF -> music -> BLE -> clock -> GIF
+    clockSubPage = 0;
     saveMode();
     closeGif();
     mediaDirty = true;
