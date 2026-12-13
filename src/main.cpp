@@ -3756,13 +3756,22 @@ static void loadWeatherCache() {
   if (weatherCacheLoaded) return;
   weatherCacheLoaded = true;
   prefs.begin("aiixi-clip", true);
-  weatherCache.county = prefs.getUChar("wx_c_county", 0xFF);
-  weatherCache.condition = prefs.getString("wx_c_cond", "");
-  weatherCache.tempMin = prefs.getInt("wx_c_tmin", 0);
-  weatherCache.tempMax = prefs.getInt("wx_c_tmax", 0);
-  weatherCache.rainChance = prefs.getInt("wx_c_pop", -1);
-  weatherCache.period = prefs.getString("wx_c_period", "");
-  weatherCache.fetchedAt = (time_t)prefs.getULong64("wx_c_at", 0);
+  // isKey guards: missing keys log NOT_FOUND errors otherwise
+  // (normal on first boot before any successful fetch).
+  if (prefs.isKey("wx_c_county"))
+    weatherCache.county = prefs.getUChar("wx_c_county", 0xFF);
+  if (prefs.isKey("wx_c_cond"))
+    weatherCache.condition = prefs.getString("wx_c_cond", "");
+  if (prefs.isKey("wx_c_tmin"))
+    weatherCache.tempMin = prefs.getInt("wx_c_tmin", 0);
+  if (prefs.isKey("wx_c_tmax"))
+    weatherCache.tempMax = prefs.getInt("wx_c_tmax", 0);
+  if (prefs.isKey("wx_c_pop"))
+    weatherCache.rainChance = prefs.getInt("wx_c_pop", -1);
+  if (prefs.isKey("wx_c_period"))
+    weatherCache.period = prefs.getString("wx_c_period", "");
+  if (prefs.isKey("wx_c_at"))
+    weatherCache.fetchedAt = (time_t)prefs.getULong64("wx_c_at", 0);
   prefs.end();
   weatherCache.ok = weatherCache.condition.length() > 0;
 }
@@ -3841,13 +3850,32 @@ static void drawWeatherPage() {
 // bytes so a missing number cannot run into the next sentence.
 static int scanInt(const String& s, int pos, int limit) {
   int end = min((int)s.length(), pos + limit);
+  // Digit value at byte i (ASCII or full-width ０-９, UTF-8
+  // EF BC 90-99, which some CWA entries use), -1 if none.
+  // Sets width to the digit's byte length.
+  auto digitAt = [&](int i, int& width) -> int {
+    width = 1;
+    if (i >= end) return -1;
+    unsigned char c = (unsigned char)s[i];
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c == 0xEF && i + 2 < (int)s.length() &&
+        (unsigned char)s[i + 1] == 0xBC &&
+        (unsigned char)s[i + 2] >= 0x90 &&
+        (unsigned char)s[i + 2] <= 0x99) {
+      width = 3;
+      return (unsigned char)s[i + 2] - 0x90;
+    }
+    return -1;
+  };
   for (int i = pos; i < end; i++) {
-    char c = s[i];
-    if (c >= '0' && c <= '9') {
+    int w;
+    int d = digitAt(i, w);
+    if (d >= 0) {
       int v = 0;
-      while (i < end && s[i] >= '0' && s[i] <= '9') {
-        v = v * 10 + (s[i] - '0');
-        i++;
+      while (d >= 0) {
+        v = v * 10 + d;
+        i += w;
+        d = digitAt(i, w);
       }
       return v;
     }
@@ -3913,18 +3941,26 @@ static bool fetchWeather() {
     weatherError = "解析失敗";
     return false;
   }
+  // Real format: 'Title':'...','Content':['...',...],
+  // 'DataTime':'12/13 17:58' -- colon sits OUTSIDE the quotes,
+  // and Content's array bracket/newlines sit between colon and
+  // first sentence. Match 'Key', then colon, then next quoted
+  // string, tolerating any spacing/brackets in between.
   auto quotedAfter = [&](const char* key) -> String {
-    int p = entry.indexOf(key);
+    String pat = String("'") + key + "'";
+    int p = entry.indexOf(pat);
     if (p < 0) return "";
-    int q1 = entry.indexOf('\'', p + strlen(key));
+    int colon = entry.indexOf(':', p + pat.length());
+    if (colon < 0) return "";
+    int q1 = entry.indexOf('\'', colon + 1);
     if (q1 < 0) return "";
     int q2 = entry.indexOf('\'', q1 + 1);
     if (q2 < 0) return "";
     return entry.substring(q1 + 1, q2);
   };
-  String title = quotedAfter("Title:");
-  String sentence = quotedAfter("Content:[");
-  String dataTime = quotedAfter("DataTime:");
+  String title = quotedAfter("Title");
+  String sentence = quotedAfter("Content");
+  String dataTime = quotedAfter("DataTime");
   if (title.isEmpty() && sentence.isEmpty()) {
     Serial.println("weather: empty entry");
     weatherError = "解析失敗";
