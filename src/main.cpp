@@ -212,21 +212,33 @@ static void cycleScreenTimeout() {
   Serial.printf("display: screen timeout %u s\n", cfg.screenTimeoutSec);
 }
 
+// Brightness steps are 10%, 20%, ..., 100% everywhere (menus and
+// WebUI); cfg.brightness itself stays the raw 0-255 panel value.
+static int brightnessPct() {
+  return (cfg.brightness * 100 + 127) / 255;
+}
+
+static void setBrightnessPct(int pct) {
+  if (pct < 10) pct = 10;
+  if (pct > 100) pct = 100;
+  cfg.brightness = (uint8_t)((pct * 255 + 50) / 100);
+}
+
 static String brightnessLabel() {
-  int pct = (cfg.brightness * 100 + 127) / 255;
-  return "亮度：" + String(pct) + "%";
+  return "亮度：" + String(brightnessPct()) + "%";
 }
 
 static void cycleBrightness() {
-  static const uint8_t kLevels[] = {51, 102, 153, 204, 255};  // 20..100%
-  uint8_t next = kLevels[0];
-  for (int i = 0; i < 5; i++) {
-    if (kLevels[i] > cfg.brightness + 5) { next = kLevels[i]; break; }
-  }
-  cfg.brightness = next;
+  // Snap a stored off-step value to the nearest 10% step, then move
+  // one step up, wrapping 100% back to 10%.
+  int cur = ((brightnessPct() + 5) / 10) * 10;
+  if (cur < 10) cur = 10;
+  if (cur > 100) cur = 100;
+  setBrightnessPct(cur >= 100 ? 10 : cur + 10);
   M5.Display.setBrightness(cfg.brightness);
   saveDisplaySettings();
-  Serial.printf("display: brightness %u\n", cfg.brightness);
+  Serial.printf("display: brightness %u (%d%%)\n", cfg.brightness,
+                brightnessPct());
 }
 
 // WiFi on/off toggle (all menus). Turning off kills the radio
@@ -4860,7 +4872,7 @@ static void handleRoot() {
           "<input name=\"media_key\" type=\"password\" value=\"" +
           htmlEscape(cfg.mediaKey) +
           "\"><button type=\"button\" onclick=\"togglePw(this)\">顯示</button></div>";
-  html += "<label>亮度 (10-255)</label><input name=\"brightness\" type=\"number\" min=\"10\" max=\"255\" value=\"" + String(cfg.brightness) + "\">";
+  html += "<label>亮度 %（10-100，每 10% 一檔）</label><input name=\"brightness\" type=\"number\" min=\"10\" max=\"100\" step=\"10\" value=\"" + String(brightnessPct()) + "\">";
   html += "<label>熄屏時間（無操作後自動熄屏，按任意鍵喚醒）</label>"
           "<select name=\"screen_timeout\">";
   {
@@ -5008,7 +5020,7 @@ static void handleSave() {
   while (cfg.mediaUrl.endsWith("/")) cfg.mediaUrl.remove(cfg.mediaUrl.length() - 1);
   cfg.mediaKey = server.arg("media_key");
   int b = server.arg("brightness").toInt();
-  if (b >= 10 && b <= 255) cfg.brightness = b;
+  if (b >= 10 && b <= 100) setBrightnessPct(((b + 5) / 10) * 10);
   {
     int t = server.arg("screen_timeout").toInt();
     cfg.screenTimeoutSec =
@@ -5164,9 +5176,14 @@ static void handleDelete() {
   server.send(303, "text/plain", "");
 }
 
+// Only call once the network stack exists (STA attempt or AP):
+// socket() before WiFi low-level init asserts in lwIP and reboot-
+// loops the device. That was the wifiOff boot loop: setup skipped
+// connectSta, then unconditionally started the WebServer.
 static void startWebServer() {
   if (serverStarted) return;
   serverStarted = true;
+  Serial.println("web: server started");
   server.on("/", HTTP_GET, handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/upload", HTTP_POST,
@@ -5261,6 +5278,7 @@ static void wifiReconnectLoop() {
                     WiFi.localIP().toString().c_str(),
                     effectiveMediaUrl().c_str());
       musicDirty = true;
+      startWebServer();  // deferred offline boot (wifiOff/BLE)
       startMdns();
       startNtp();
     }
@@ -5326,8 +5344,10 @@ static void setWifiOff(bool off) {
   drawStatus("WiFi 連線中…", "");
   if (connectSta()) {
     apMode = false;
+    startWebServer();
   } else {
     startAp();
+    startWebServer();
     drawStatus("設定模式",
                String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
     delay(800);
@@ -5428,6 +5448,7 @@ static void executeWifiMenu() {
   WiFi.setSleep(true);
   if (tryConnectProfile(profile, 15000)) {
     apMode = false;
+    startWebServer();
     drawStatus("已連線", cfg.wifi[profile].ssid + "\n" +
                              WiFi.localIP().toString());
     delay(800);
@@ -5436,6 +5457,7 @@ static void executeWifiMenu() {
     delay(800);
     if (wasAp) {
       startAp();
+      startWebServer();
       drawStatus("設定模式",
                  String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
       mediaDirty = true;
@@ -5489,14 +5511,22 @@ void setup() {
   // Booting into BLE mode stays fully offline: no WiFi attempt, no
   // config AP. BtnB held at boot still forces the config AP.
   // WiFi toggled off also boots offline with the radio off.
+  Serial.printf("boot: mode %u wifiOff %d forceAp %d\n", cfg.mode,
+                cfg.wifiOff ? 1 : 0, forceAp ? 1 : 0);
   if (forceAp || (!cfg.wifiOff && cfg.mode != 2 && !connectSta())) {
     startAp();
     drawStatus("設定模式",
                String("連上 WiFi 熱點 ") + AP_SSID + "，開 http://192.168.4.1");
+    startWebServer();
   } else if (cfg.wifiOff) {
-    WiFi.mode(WIFI_OFF);
+    // Radio never initialised this boot; do not touch WiFi.mode or
+    // the WebServer until the user turns WiFi back on in a menu.
+    Serial.println("boot: wifi off, offline, web server deferred");
+  } else if (cfg.mode == 2) {
+    Serial.println("boot: BLE mode, offline, web server deferred");
+  } else {
+    startWebServer();  // STA connected
   }
-  startWebServer();
   mediaDirty = true;
   musicDirty = true;
   bleDirty = true;
@@ -5548,7 +5578,7 @@ static void wakeScreen() {
 
 void loop() {
   M5.update();
-  server.handleClient();
+  if (serverStarted) server.handleClient();
   clockService();
   // Screen timeout: any button press counts as activity; while off,
   // a press only wakes (consumed, no action).
